@@ -11,6 +11,7 @@ from unittest import mock
 
 from bench import netcheck
 from bench.netcheck import NetCheck
+from peersync import app
 from tests.helpers import ThreadLeakCheck, free_port, wait_until
 
 HOST = "127.0.0.1"
@@ -119,6 +120,28 @@ class TestNetCheck(unittest.TestCase):
             code, out = run(f"{HOST}:{port}", "--port", str(busy.getsockname()[1]))
             self.assertEqual(code, 1)
             self.assertIn("Close PeerSync", out)
+
+    def test_own_addresses(self):
+        """G13.1: the address that others can reach comes first, before the networks of virtual machines."""
+        real, virtual = "192.168.1.5", "172.31.176.1"
+        for name, route, names, expected in (
+                ("virtual machine", real, [virtual, real, "127.0.0.1"], [real, virtual]),
+                ("not in the list of names", real, [virtual], [real, virtual]),
+                ("no route", OSError(), [real, "127.0.0.1"], [real]),
+                ("name unknown", real, OSError(), [real]),
+                ("no network", OSError(), OSError(), []),
+                ("only this computer", "127.0.0.1", ["127.0.0.1"], []),
+                ("no address yet", "0.0.0.0", ["0.0.0.0", real], [real])):
+            with self.subTest(name), mock.patch.object(app.socket, "socket") as fake, \
+                    mock.patch.object(app.socket, "gethostbyname_ex") as lookup:
+                sock = fake.return_value.__enter__.return_value
+                fake.return_value.__exit__.return_value = False
+                if isinstance(route, OSError):
+                    sock.connect.side_effect = route
+                sock.getsockname.return_value = (route, 50000)
+                lookup.side_effect = [names if isinstance(names, OSError) else ("pc", [], names)]
+                self.assertEqual(app.own_addresses(), expected)
+                self.assertEqual((sock.send.called, sock.sendto.called), (False, False), "it must send nothing")
 
     def test_time_limit(self):
         """G13.1: a laptop that never answers ends the check when the time is up, and not later."""

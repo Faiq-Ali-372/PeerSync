@@ -18,6 +18,7 @@ import sys
 import threading
 import time
 
+from peersync.app import own_addresses
 from peersync.config import DEFAULT_PORT
 
 GREETING = b"PeerSync netcheck "            # followed by the caller's own port and a line break
@@ -119,13 +120,6 @@ def _read_line(sock: socket.socket) -> bytes:
             break
         line += data
     return line
-
-
-def own_addresses() -> list[str]:
-    """This computer's addresses in the local network."""
-    with contextlib.suppress(OSError):
-        return [a for a in socket.gethostbyname_ex(socket.gethostname())[2] if not a.startswith("127.")]
-    return []
 
 
 def address(text: str) -> Address:

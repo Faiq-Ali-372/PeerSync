@@ -3,7 +3,7 @@
 The checks parse every product module with `ast` (nothing is imported or run):
 
 - G0.3 layer rule (plan §3): a module may import only from its own layer or below.
-- G0.4 boundaries (plan §2): only peersync/ui/gui.py imports tkinter; the UI and
+- G0.4 boundaries (plan §2): only gui.py, widgets.py and start.py in peersync/ui import tkinter; the UI and
   main.py never import socket; nothing uses asyncio or multiprocessing (decision D2).
 - G0.5 no magic timeouts (plan §2 rule 6): no numeric literal is passed as a timeout
   or sleep outside config.py.
@@ -45,6 +45,12 @@ LAYERS = {
     "peersync.ui": 4,
     "peersync.ui.cli": 4,
     "peersync.ui.gui": 4,
+    "peersync.ui.state": 4,
+    "peersync.ui.cables": 4,
+    "peersync.ui.theme": 4,
+    "peersync.ui.profile": 4,
+    "peersync.ui.widgets": 4,
+    "peersync.ui.start": 4,
     "main": 4,
     "bench.make_files": 4,
     "bench.launch": 4,
@@ -57,6 +63,7 @@ LAYERS = {
 LOCAL_TOP_LEVEL = {"peersync", "bench", "main"}
 TIMEOUT_FUNCS = {"settimeout", "sleep", "join", "wait", "dump_traceback_later"}
 CONFIG_MODULE = "peersync.config"
+TKINTER_MODULES = ("peersync.ui.gui", "peersync.ui.widgets", "peersync.ui.start")
 
 
 # ------------------------------------------------------------------- helpers
@@ -120,8 +127,8 @@ def boundary_violations(module: str, source: str) -> list[str]:
     problems = []
     for line, name in imported_modules(module, source):
         top = name.split(".")[0]
-        if top == "tkinter" and module != "peersync.ui.gui":
-            problems.append(f"{module}:{line} imports tkinter (only peersync.ui.gui may)")
+        if top == "tkinter" and module not in TKINTER_MODULES:
+            problems.append(f"{module}:{line} imports tkinter (only {', '.join(TKINTER_MODULES)} may)")
         if top in ("socket", "socketserver") and (module.startswith("peersync.ui") or module == "main"):
             problems.append(f"{module}:{line} imports {top} (the UI must use the Node API)")
         if top in ("asyncio", "multiprocessing"):
@@ -222,11 +229,13 @@ class TestLayerRule(unittest.TestCase):
 class TestBoundaries(unittest.TestCase):
 
     def test_checker_detects_violations(self):
-        """G0.4: tkinter outside gui.py, socket in the UI, and asyncio/multiprocessing are flagged."""
+        """G0.4: tkinter outside the window's three modules, socket in the UI, and asyncio/multiprocessing are flagged."""
         bad = [
             ("peersync.node", "import tkinter"),
             ("peersync.ui.cli", "from tkinter import ttk"),
             ("main", "import tkinter as tk"),
+            ("peersync.ui.state", "import tkinter"),
+            ("peersync.ui.profile", "from tkinter import font"),
             ("peersync.ui.gui", "import socket"),
             ("peersync.ui.cli", "from socket import create_connection"),
             ("main", "import socket"),
@@ -240,7 +249,7 @@ class TestBoundaries(unittest.TestCase):
         self.assertEqual(boundary_violations("peersync.connection", "import socket"), [])
 
     def test_real_code_respects_boundaries(self):
-        """G0.4: the real code keeps tkinter in gui.py, sockets out of the UI, and uses threading only."""
+        """G0.4: the real code keeps tkinter in the window's three modules, sockets out of the UI, and uses threading only."""
         self.assertEqual(check_all(boundary_violations), [])
 
 

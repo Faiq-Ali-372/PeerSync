@@ -6,6 +6,7 @@ Every program and test creates nodes here. Adding a feature means adding one
 
 import contextlib
 import ctypes
+import socket
 
 from peersync.chunk_server import ChunkServer
 from peersync.config import Settings
@@ -32,6 +33,19 @@ def build_node(name: str, port: int, data_dir: str, host: str = "0.0.0.0",
     node.attach("chunk_server", ChunkServer(node, files))
     node.attach("downloads", DownloadManager(node, files))
     return node
+
+
+def own_addresses() -> list[str]:
+    """This computer's addresses in the local network. The first one is most likely what the others can reach."""
+    found = []
+    with contextlib.suppress(OSError), socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+        # For UDP, connect() sends nothing. It only makes the system choose the network it would use. That
+        # skips the networks of virtual machines, which other computers can't reach. (An address for examples.)
+        sock.connect(("192.0.2.1", 9))
+        found.append(sock.getsockname()[0])
+    with contextlib.suppress(OSError):
+        found += socket.gethostbyname_ex(socket.gethostname())[2]
+    return [a for a in dict.fromkeys(found) if not a.startswith("127.") and a != "0.0.0.0"]
 
 
 def set_full_speed(on: bool) -> None:

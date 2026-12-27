@@ -13,7 +13,7 @@ This is the group's agreed plan for building PeerSync: the system architecture, 
 | Proposal | `PeerSync_PDC_Project_Proposal_Revised.docx` (this is the version to follow) |
 | Instructor's conditions | Parallel work: multi-threaded, chunked download from several peers. Measure throughput against number of peers and against file size. |
 | Language | Python 3.10+ (developed on 3.15). Standard library only, except `matplotlib` for charts. |
-| Status | **Gates G1–G10 are ✅**, audited 2026-12-26. P0 still needs teammates' installs. **G12 is ✅.** All automatic tests of G11 pass. **Open: G11.6**, the checklist that a person has to do. **P13 is in progress**: the network check and the benchmark for several laptops are written and tested on one PC. G13 itself needs the laptops. |
+| Status | **Gates G1–G10 are ✅**, audited 2026-12-26. P0 still needs teammates' installs. **G12 is ✅.** All automatic tests of G11 pass. **Open: G11.6**, the checklist that a person has to do. **P13 is in progress**: the network check and the benchmark for several laptops are written and tested on one PC. G13 itself needs the laptops. **P11b (the new window) is built** and its automatic tests passed 5 of 5; later the same day G11.2 and G11.13 failed on battery power (gate log). G11.6 is missing. |
 
 ---
 
@@ -80,7 +80,7 @@ This is the group's agreed plan for building PeerSync: the system architecture, 
 
 ```
 ┌────────────────────────────────────────────────────────────┐
-│  UI layer          ui/cli.py   ui/gui.py   main.py   bench/│   calls Node API, reads events
+│  UI layer          ui/   main.py   bench/                  │   calls Node API, reads events
 ├────────────────────────────────────────────────────────────┤
 │  Assembly layer    app.py                                   │   build_node(): Node + features
 ├────────────────────────────────────────────────────────────┤
@@ -301,7 +301,7 @@ class Event:
 | reconnect | 1 per lost peer | discovery.py | dials it again a few times |
 | share-folder | 1 per node, at startup | file_store.py | hashes and shares `shared/` and `downloads/` |
 | hash | 1 per `share_file()` call | file_store.py | hashes that file |
-| GUI sender, GUI share | 1; 1 per file being shared | ui/gui.py | calls that may take long, so the window never waits. They never touch Tkinter |
+| GUI sender, GUI share, GUI connect | 1; 1 per file being shared; 1 per attempt to connect (P11b) | ui/gui.py | calls that may take long, so the window never waits. They never touch Tkinter |
 | reply sender | at most 1 per peer, only while that peer's connection is busy | node.py | sends waiting replies (ACK, HAVE), so a reader never blocks on a send (two blocked readers would deadlock) |
 | download coordinator | 1 per download | downloader.py | WHO_HAS, manifest, start workers, finish |
 | download worker | 1 per source in each download | downloader.py | the chunk request loop |
@@ -369,6 +369,21 @@ class Settings:
 py main.py --name A --port 5001 --dir nodes/A [--connect 127.0.0.1:5000]
            [--host 0.0.0.0] [--upload-limit 5MB] [--ui cli|gui] [--log-level INFO]
 ```
+From P11b on, `py main.py --ui gui` also works without `--name` and `--dir`: the start page asks for them. With `--name`, the window opens as before, without a start page and without reading or writing a profile. The terminal UI still needs both.
+
+### The profile (P11b)
+`profile.json` in the folder `PeerSync` in the user's home folder. It isn't an account: it stays on this computer, and nothing in it proves who someone is.
+
+| Field | Meaning |
+|---|---|
+| `name` | the name others see, 1 to `MAX_NAME_CHARS` characters |
+| `folder` | this node's own folder, as `--dir`; default: the folder of the profile |
+| `port` | default `DEFAULT_PORT` |
+| `upload_limit` | bytes per second, or `null` |
+| `last_address` | `HOST:PORT` of the last computer that was typed in, or `null` |
+| `colours` | `"light"` or `"dark"` |
+
+A new name, folder, port or upload limit counts from the next start, because a `Node` gets them when it is created. The file is written to a temporary name and then renamed, so a crash can't leave half a profile.
 
 ### Per-node data folder (`--dir`); every node needs its own
 ```
@@ -408,7 +423,14 @@ Member roles are **A**: core and networking, **B**: files and parallel download,
 | `peersync/downloader.py` | `DownloadManager`, coordinator, workers | B | 6–8 |
 | `peersync/rate_limit.py` | `TokenBucket` upload limiter | B | 9 |
 | `peersync/ui/cli.py` | terminal UI | C | 10 |
-| `peersync/ui/gui.py` | Tkinter GUI | C | 11 |
+| `peersync/ui/gui.py` | Tkinter GUI: the window, its tick and its threads | C | 11, 11b |
+| `peersync/ui/state.py` | what the window should show, without Tkinter (`GuiState`, moved out of `gui.py`) | C | 11b |
+| `peersync/ui/cables.py` | the paths of the cables and of the moving pieces, without Tkinter | C | 11b |
+| `peersync/ui/theme.py` | colours (light and dark), sizes and font names, without Tkinter | C | 11b |
+| `peersync/ui/profile.py` | read, check and save the profile (§8), without Tkinter | C | 11b |
+| `peersync/ui/widgets.py` | the drawn parts: panel with cables, squares, logo, buttons, chat | C | 11b |
+| `peersync/ui/start.py` | the start pages: create a profile, join, welcome back | C | 11b |
+| `peersync/ui/fonts/` | Schibsted Grotesk (3 files, about 280 KB) and its licence, the SIL Open Font License | C | 11b |
 | `bench/make_files.py` | generate test files | C | 12 |
 | `bench/launch.py` | start N local nodes as subprocesses | C | 12 |
 | `bench/run_matrix.py` | throughput experiments → CSV | C (with B) | 12 |
@@ -439,7 +461,7 @@ P0 Setup
                                       │      ─▶ P7 Parallel multi-source ─▶ P8 Fault tolerance   │
                                       │      P9 Rate limiter (independent, can start any time)   │
                                       │                                                          ▼
-                                      └─▶ P10 CLI ─▶ P11 GUI          P12 Benchmarks (after P7–P9)
+                                      └─▶ P10 CLI ─▶ P11 GUI ─▶ P11b  P12 Benchmarks (after P7–P9)
                                                                            └─▶ P13 Multi-laptop tests, demo, report
 ```
 After P2, **three tracks run in parallel**: A on P3–P4, B on P5–P9, C on P10–P11 and then P12. Each track touches only its own files (§9).
@@ -472,7 +494,7 @@ After P2, **three tracks run in parallel**: A on P3–P4, B on P5–P9, C on P10
 | G0.1 | Environment check | Python ≥ 3.10; `tkinter` and `matplotlib` import; `py -m tests.run_gate` runs and reports |
 | G0.2 `[bad-input]` | `Settings` validation | Defaults are valid. `PEER_TIMEOUT_S <= 2*PING_INTERVAL_S`, `CHUNK_SIZE <= 0`, `CHUNK_SIZE > MAX_PAYLOAD_BYTES` and a negative timeout each raise `ValueError` |
 | G0.3 | **Layer rule enforced** | An `ast` scan of every module in `peersync/` finds no import from a higher layer (§3). The test fails if, for example, `protocol.py` imports `node`, or `node.py` imports `ui` |
-| G0.4 | **Thread-safety boundaries enforced** | Only `ui/gui.py` imports `tkinter`. `ui/*` never imports `socket`. `main.py` doesn't import `socket` either; the wire, core and feature layers and `bench/` may. Nothing imports `asyncio` or `multiprocessing` (D2) |
+| G0.4 | **Thread-safety boundaries enforced** | Only `ui/gui.py` imports `tkinter`; from P11b on also `ui/widgets.py` and `ui/start.py`. `ui/*` never imports `socket`. `main.py` doesn't import `socket` either; the wire, core and feature layers and `bench/` may. Nothing imports `asyncio` or `multiprocessing` (D2) |
 | G0.5 | No magic timeouts | The `ast` scan finds no numeric literal passed to `settimeout(`, `sleep(` or `join(timeout=` outside `config.py` and `tests/` |
 | G0.6 | Helpers test themselves | `wait_until` returns as soon as the condition is true and raises `TimeoutError` with a clear message when it isn't. `ThreadLeakCheck` *fails* on a deliberately leaked thread. `make_random_file` with the same seed gives the same SHA-256 |
 
@@ -782,6 +804,48 @@ After P2, **three tracks run in parallel**: A on P3–P4, B on P5–P9, C on P10
 
 ---
 
+### P11b: The new window (L) · C
+The look was agreed on 2026-12-27: the "cable version" in soft yellow. The idea: **a file is a grid of squares, one per piece, and a cable runs from every person who sends to that file.** So the window shows the parallel download itself. The network code, protocol, Node API and events don't change.
+
+**What it shows, and where the data comes from**
+| Part | Rule |
+|---|---|
+| People | A yellow panel like a patch panel. Everyone gets a port and a wire colour in the order they join: blue, orange, green, brown, then the same four with white stripes. From the ninth person on: grey. The initials are always there, so nobody has to rely on colours. The empty port is "Connect to a computer" |
+| Cables | A cable reaches the file while that person sends pieces of the file on the screen. It is thicker for a faster person. If a person leaves, the cable goes and the port stays empty. A person who isn't sending has a short, loose cable |
+| Squares | `per_peer` in `transfer_progress` says how many pieces each person has sent, not which. So the squares are filled **in the order in which pieces arrive**, not by their place in the file. A file with more than 240 pieces shows several pieces per square |
+| Moving pieces | A piece starts to move only after a real piece has arrived, so the animation never shows something that didn't happen. At most 3 per person at once. None if Windows is set to show no animations |
+| Speed of a person | the pieces of the last 2 seconds |
+| Chat | One conversation with everyone and one with each person, instead of one mixed list. Unread messages are counted |
+| Speed page | The downloads since the program started (`transfer_done`): average MB/s by the number of people who sent at least one piece |
+| Yellow | always "you": your messages and your files |
+
+**Tasks** (in this order; the program works after each one)
+- [x] Split `gui.py`: move `GuiState` to `state.py`. Nothing else changes, and all G11 tests pass as they are
+- [x] `theme.py` and `cables.py`, and in `state.py`: conversations, squares in order of arrival, speed per person, downloads for the speed page
+- [x] `widgets.py` and the new main window: panel, cables, squares, files, chat, light and dark, small windows from 800 × 600
+- [x] Connect from the window. `own_addresses()` moves from `bench/netcheck.py` to `app.py`, so the window can show this computer's address
+- [x] `profile.py`, `start.py` and `main.py`: the start pages
+- [x] Speed page and settings page
+- [x] Our font, the logo as window icon, the colour of the title bar. Without them (other systems, missing files) the window uses what is there
+- [x] README: new pictures and the start without `--name`
+
+**Gate G11, new tests** (G11.1–G11.7 stay. G11.1 and G11.3 expect conversations instead of one mixed chat; no limit changes)
+| ID | Test | Pass criteria |
+|---|---|---|
+| G11.8 `[edge]` | Squares and speeds | 1,000 random progress sequences with a fixed seed, with files of 0, 1, 240, 241 and 5,000 pieces: the squares of each person always match `per_peer`, a filled square never changes its colour, and a finished file has no empty square |
+| G11.9 `[edge]` | Cables | For every combination of senders among 8 people: no two cables cross, every cable ends at the right port, and a moving piece starts at the person, ends at the file and never jumps |
+| G11.10 `[race]` | Conversations | 5,000 random events with a fixed seed: every message is in exactly the right conversation, and the unread counts are exact. If the chosen person leaves while a message is being typed, it is sent to nobody else |
+| G11.11 `[bad-input]` | Profile | No file, half a file, wrong types, a name that is too long, an unknown field, a folder that can't be written: always a clear message or the start page, never a traceback. If saving fails halfway, the old profile is still complete |
+| G11.12 `[fault]` | Start pages | In a real window with real nodes: create a profile and join; an address without an answer shows a message, and the window doesn't freeze meanwhile; start as the first person; welcome back; `--name` skips the pages |
+| G11.13 `[stress]` | **Animation and load** | A real download from 3 people with 2,000 pieces, 10 people in the panel and 500 chat messages at the same time: no tick and no animation step takes more than 50 ms, and the file is correct |
+| G11.14 | Readable | Every pair of text and background colour in light and dark has a contrast of at least 4.5:1. At 800 × 600 with the longest names, no text or button is cut off or covered. Without the font files, the window opens with Segoe UI |
+
+G11.6, the checklist for a person, is done **once, on the new window**, with these additions: light and dark, 100 % and 150 % screen scaling, and a comparison with the agreed design.
+
+**Exit criteria:** G0 and G11 pass 5 times in a row, G1–G10, G12 and G13.7 pass once, G11.6 is signed off, and a race check on the new threaded code finds nothing.
+
+---
+
 ### P12: Benchmarks and charts (M) · C, with B
 **Tasks**
 - [x] `bench/make_files.py`: random files of 10, 50, 100, 250 and 500 MB (fixed seed, so every machine gets identical files)
@@ -917,7 +981,9 @@ Record every gate result here. A phase is closed only when its row shows ✅.
 | Audit of G0–G10 | 2026-12-26 | none (repo created in P13) | Claude | As G10, but G2 was run again on its own; then `--only G3.2`, `G3.3`, `G8.1`, `G8.6` and `G8.8`, each `--repeat 20`; then `--only G7.2`, `G7.3` and `G7.4`, each `--repeat 10`; then every gate once on Python 3.10.11 | ✅ PASS 5/5 each (ran=46 + 15 + 34 + 28 + 18 + 23 + 26 + 18 + 21 + 11 + 19 = 259, failures=0 errors=0 skipped=0); 20/20 and 10/10 each | 12 new tests. G2 first failed 1 run because of a mistake in a new test, then passed 10/10. On 3.10, all pass except the `tkinter` import, which the portable Python used here doesn't include |
 | G11 | 2026-12-26 | none (repo created in P13) | Claude | `run_gate --only G0 --repeat 5`, the same for G1–G3 and then G4–G6, side by side; then G7 and G9; then G8 and G10; then `--only G3.2`, `G3.3` (20 times) and `G3.12`, `G7.2`, `G7.3`, `G7.4` (10 times). After the last change, which was in the window only: G0, G10 and G11, each `--repeat 5`, and the full suite once | Automatic tests PASS 5/5 each (ran=46 + 15 + 35 + 34 + 18 + 24 + 26 + 18 + 21 + 11 + 19 + 27 = 294, failures=0 errors=0 skipped=0); 20/20 and 10/10. **Not closed: G11.6 (checklist) is open** | G11 first failed 1 run in G11.2 (51.8 ms, limit 50): Windows 11 slows down and interrupts background programs on battery. Fixed in the window, limit unchanged: full speed while there is work (G11.7), and cards of old downloads are reused. After that, the flood passed 20 of 20 in the situation where 5 of 16 had failed. **2026-12-27: G11.2 failed again** (64 ms) next to other gates and a busy browser. Measured in 12 runs: 1 of 6 failed with the browser alone, 5 of 6 with other gates as well; our own work per tick was at most 36 ms, the rest was other programs using the processor. Test and limit unchanged: run G11 alone, with other programs closed |
 | G12 | 2026-12-26 | none (repo created in P13) | Claude | `run_gate --only G0 --repeat 5`, the same for G1–G3 and then G4–G6, side by side; then G11; then G12; then G7 and G9; then G8 and G10. `bench.run_matrix`: all experiments, 5 repeats, one PC | ✅ PASS 5/5 each (ran=46 + 15 + 35 + 34 + 18 + 24 + 26 + 18 + 21 + 11 + 19 + 27 + 29 = 323, failures=0 errors=0 skipped=0). Results and charts are in `results/` (committed in P13) | 51/51 deliberate bugs caught, one of them only on Python 3.10, where it matters. 500 MB with 4 sources: 3.97× as fast with 5 MB/s per source, 1.46× without a limit. G12 was run 5 more times after the last corrections: 5/5. E7: 2 requests in flight are 37% faster than 1, so 2 stays (ADR 0009). E1, E5, E6 and E7 were measured again, on battery at full speed: the first results mixed mains and battery power, and Windows had slowed the programs down |
+| G11, new window (P11b) | 2026-12-27 | none yet | Claude | G0–G10 and G13 once, in three lanes; G12 once, alone. After the last changes, which were in the window only: `run_gate --only G0 --repeat 5`, then `--only G11 --repeat 5`, alone | Automatic tests PASS: G0 5/5 (ran=46), G11 5/5 (ran=60), the others once (ran=15 + 35 + 34 + 18 + 24 + 26 + 18 + 21 + 11 + 19 + 29 + 20), failures=0 errors=0 skipped=0. **Not closed: G11.6 (checklist) is open** | 61/61 deliberate bugs caught. Race check of the new threaded code: nothing found. The window tests also pass on Python 3.10.11 with Tk 8.6 (this PC has Tk 9.0); G0–G10, G12 and G13 were not run there. Real run: 200 MB from two other programs at 25 MB/s each: 50.7 MB/s, 100 pieces from each, slowest tick 10.8 ms |
 | G13 | 2026-12-27 | none yet | Claude | `run_gate --only G13 --repeat 5` next to `--only G0 --repeat 5`; then `--only G12 --repeat 5`; then G11 once; then G1–G10 once, in three lanes; G5 again `--repeat 5` after its fix | **Open.** G13.7 and the program for G13.1 are tested on one PC: G13 PASS 5/5 (ran=20 failures=0 errors=0 skipped=0), G0 5/5 (46), G12 5/5 (29), G1–G11 PASS once each | 57/57 deliberate bugs caught. G13.1–G13.6 need the laptops. **G5 first failed:** a G5.7 test hung. Cause: the test stopped reading after 100 answers; if these overtook the last large messages, the sender waited for ever (54 of 362 runs under load). Fixed in the test, which now also requires all 20 messages: 0 of 2,066 failed |
+| Three fixes after an audit | 2026-12-27 | none yet | Claude | All gates once: G0 + G1 + G3, G2 + G4 + G13, G5 + G6 and G8 + G10 side by side; then G7 and G9; then G12; then G11. Then `--only G5.7`, `--only G7.7 --only G7.12` and `--only G13.1`, each `--repeat 10` | G0–G10, G12 and G13 PASS (ran=95 + 74 + 51 + 40 + 20 + 11 + 29 = 320, failures=0 errors=0 skipped=0); 10/10 each. **G11 FAIL (ran=60 failures=1): G11.13** | 4 new tests, 14/14 deliberate bugs caught. Fixed: a source behind a firewall is reported as such (G7.12); a deleted or edited file isn't offered any more (G5.7, G7.7). Tested for the first time: `own_addresses()` (G13.1). **G11.13 is open:** slowest tick 97 ms, limit 50. Not caused by these fixes: on battery it failed 4 of 4 with them and 4 of 4 without. Before the commit, all gates once more, on battery: G0–G10, G12 and G13 PASS; G11 FAIL (ran=60 failures=2): G11.2 66 ms and G11.13 80 ms. To do: run it on mains power with other programs closed |
 
 ---
 
@@ -1026,6 +1092,8 @@ If there are `multi-pc` results, charts 1–3 are drawn a second time with only 
 | D10 | Chunk size | **1 MiB** (tune in E6) | Balance between request overhead and parallelism |
 | D11 | Development environment | **One PC, several local nodes**; borrowed laptops for P13 | Easier to get than 3 computers |
 | D12 | Duplicate requests for the last chunks | **Not for now** | Measure the speedup first (ADR 0010) |
+| D13 | Look of the window | **Patch panel, cables and squares** (P11b), still only Tkinter | It shows the parallel download from several people, which is the core of the project |
+| D14 | Sign-up | **A profile on this computer**, no account and no password | There is no server that could check a password, and authentication is out of scope (§1) |
 
 The main decisions are explained in [docs/adr/](docs/adr/README.md), and the diagrams are in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 

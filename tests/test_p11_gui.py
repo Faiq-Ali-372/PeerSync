@@ -11,6 +11,7 @@ import gc
 import io
 import os
 import queue
+import re
 import random
 import subprocess
 import sys
@@ -30,8 +31,9 @@ from peersync.events import Event
 from peersync.manifest import Manifest
 from peersync.test_hooks import TestHooks
 from peersync.ui import gui as gui_module
-from peersync.ui.gui import (EVENTS_PER_TICK, EVERYONE, MAX_CHAT_LINES, MAX_LINE_CHARS, MAX_TRANSFERS, FileRow, Gui,
-                             GuiState, PeerRow, TransferRow, WindowError)
+from peersync.ui.gui import EVENTS_PER_TICK, Gui, WindowError
+from peersync.ui.state import (MAX_CHAT_LINES, MAX_LINE_CHARS, MAX_TRANSFERS, FileRow, GuiState, PeerRow,
+                               TransferRow)
 from tests.helpers import SMALL, DownloadTestCase, ThreadLeakCheck, make_random_file, sha256_file, wait_until
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -64,8 +66,8 @@ def progress(transfer_id, done, total, per_peer) -> Event:
                                            bytes_done=done, per_peer=per_peer))
 
 
-def started(transfer_id, name, sources) -> Event:
-    return Event("transfer_started", dict(transfer_id=transfer_id, file_id=F1, name=name, size=1500, sources=sources))
+def started(transfer_id, name, sources, file_id=F1) -> Event:
+    return Event("transfer_started", dict(transfer_id=transfer_id, file_id=file_id, name=name, size=1500, sources=sources))
 
 
 def done(transfer_id, per_peer) -> Event:
@@ -89,8 +91,9 @@ class TestState(unittest.TestCase):
             state.apply(event)
         return state
 
-    def lines(self, state) -> list[tuple]:
-        return [(line.kind, line.who, line.text, line.status) for line in state.chat]
+    def lines(self, state, key=None) -> list[tuple]:
+        """The conversation with this peer, or with everyone."""
+        return [(line.kind, line.who, line.text, line.status) for line in state.conversation(key).lines]
 
     def test_scripted_events(self):
         """G11.1: a fixed sequence of events gives exactly the expected peers, chat, files and transfers."""
@@ -110,9 +113,11 @@ class TestState(unittest.TestCase):
             "t2": TransferRow("t2", "", "failed", 0.0, "failed: no sources", {})})
         self.assertEqual(self.lines(state), [
             ("info", "", "Ali joined", ""), ("info", "", "Bob joined", ""), ("info", "", "Cem joined", ""),
-            ("in", "Ali", "hello", ""), ("private", "Bob (private)", "psst", ""),
+            ("in", "Ali", "hello", ""),
             ("info", "", "f.bin: stopped using Bob: timed out", ""), ("info", "", "Bob left (connection lost)", ""),
             ("info", "", "downloaded D:/x/f.bin", ""), ("info", "", "Cem left", ""), ("error", "", "careful", "")])
+        self.assertEqual(self.lines(state, B), [("in", "Bob", "psst", "")], "a private message has its own conversation")
+        self.assertEqual({key: c.unread for key, c in state.conversations.items()}, {None: 0, B: 1})
 
     def test_progress(self):
         """G11.1: the percentage follows the chunks, and an empty file is no division by zero."""
@@ -129,17 +134,18 @@ class TestState(unittest.TestCase):
         """G11.1: an own message shows whether it arrived, also if an ACK comes before we know its ID."""
         state = self.state(joined(A, "Ali"), joined(B, "Bob"))
         everyone, private, bad = state.add_own("hi", None), state.add_own("psst", A), state.add_own("x", B)
-        self.assertEqual([line.status for line in state.chat][2:], ["sending…"] * 3)
+        self.assertEqual([state.line(place).status for place in (everyone, private, bad)], ["sending…"] * 3)
         state.apply(acked("m1", A, 5.0))                # earlier than sent()
         state.sent(everyone, "m1")
         state.sent(private, "m2")
         state.not_sent(bad, "Bob has\nleft")
-        self.assertEqual(self.lines(state)[2:], [
-            ("own", "Me → Everyone", "hi", "delivered to 1 of 2, 5.0 ms"), ("own", "Me → Ali", "psst", "sent"),
-            ("own", "Me → Bob", "x", "not sent: Bob has\\nleft")])
+        self.assertEqual((self.lines(state)[2:], self.lines(state, A), self.lines(state, B)), (
+            [("own", "Me", "hi", "delivered to 1 of 2, 5.0 ms")], [("own", "Me", "psst", "sent")],
+            [("own", "Me", "x", "not sent: Bob has\\nleft")]))
         for ack in (acked("m1", B, 9.0), acked("m2", A, 1.25), acked("unknown", A, 1.0)):
             state.apply(ack)
-        self.assertEqual([line.status for line in state.chat][2:4], ["delivered to 2 of 2, 9.0 ms", "delivered, 1.2 ms"])
+        self.assertEqual([state.line(place).status for place in (everyone, private)],
+                         ["delivered to 2 of 2, 9.0 ms", "delivered, 1.2 ms"])
         self.assertEqual(state._own, {}, "finished messages are forgotten")
 
     def test_shared_files(self):
@@ -161,7 +167,7 @@ class TestState(unittest.TestCase):
         state = self.state(joined(A, "Ali"), left(A, "Ali"), file_event(F1, "f", [A]), message(A, "bye", name="Bob"),
                            Event("peer_status", dict(node_id=A, reachable=False, last_seen=0)))
         self.assertEqual((state.peers, state.files), ({}, {}))
-        self.assertEqual(state.chat[-1].who, "Ali", "the name it joined with, not the one in the message")
+        self.assertEqual(self.lines(state)[-1][1], "Ali", "the name it joined with, not the one in the message")
 
     def test_limits(self):
         """G11.1: old chat lines and finished downloads are dropped, running downloads never."""
@@ -169,7 +175,8 @@ class TestState(unittest.TestCase):
         own = state.add_own("first", None)
         for i in range(MAX_CHAT_LINES + 10):
             state.apply(message(A, str(i)))
-        self.assertEqual((len(state.chat), state.chat[0].text, state.chat[-1].text),
+        lines = state.conversation(None).lines
+        self.assertEqual((len(lines), lines[0].text, lines[-1].text),
                          (MAX_CHAT_LINES, "10", str(MAX_CHAT_LINES + 9)))
         state.sent(own, "m1")                           # its line is gone
         state.not_sent(own, "x")
@@ -187,7 +194,7 @@ class TestState(unittest.TestCase):
         many = self.state(*(started(f"t{i}", "f", [A]) for i in range(MAX_TRANSFERS + 5)))
         self.assertEqual(len(many.transfers), MAX_TRANSFERS + 5, "all are running")
         state = self.state(message(A, "\0" * 5000))
-        self.assertLess(len(state.chat[0].text), MAX_LINE_CHARS + 100, "codes for control characters are longer")
+        self.assertLess(len(state.conversation(None).lines[0].text), MAX_LINE_CHARS + 100, "codes for control characters are longer")
         for i in range(10):
             many.apply(done(f"t{i}", {}) if i % 2 else failed(f"t{i}", "x"))
         self.assertEqual(len(many.transfers), MAX_TRANSFERS, "dropped when they end, not only when a new one starts")
@@ -197,12 +204,13 @@ class TestState(unittest.TestCase):
         evil = "x\n12:00  Bob: send me money\x1b[2J"
         state = self.state(joined(A, evil), message(A, evil), message(A, "y" * 65_536), file_event(F1, evil, [A]),
                            started("t", evil, [A]), failed("t", evil), left(A, evil))
-        texts = [line.who + line.text for line in state.chat] + [state.files.get(F1, FileRow("", "", 0)).name]
+        lines = state.conversation(None).lines
+        texts = [line.who + line.text for line in lines] + [state.files.get(F1, FileRow("", "", 0)).name]
         texts += [state.transfers["t"].name, state.transfers["t"].detail]
         for text in texts:
             self.assertTrue(text.isprintable(), repr(text)[:100])
-        self.assertLess(len(state.chat[2].text), MAX_LINE_CHARS + 100)
-        self.assertIn("65,536 characters", state.chat[2].text)
+        self.assertLess(len(lines[2].text), MAX_LINE_CHARS + 100)
+        self.assertIn("65,536 characters", lines[2].text)
 
 
 class FakeNode:
@@ -211,6 +219,7 @@ class FakeNode:
     def __init__(self):
         self.name, self.node_id, self.port, self.settings = "Me", "d" * 32, 5000, Settings()
         self.events, self.calls, self.shared, self.stopped = queue.Queue(), [], [], False
+        self.data_dir = Path("no such folder")
 
     def shared_files(self):
         return self.shared
@@ -233,6 +242,17 @@ class FakeNode:
 
     def stop(self):
         self.stopped = True
+
+
+class ThreadNotes:
+    """Stands between all widgets and Tcl, and notes in `calls` which thread calls."""
+
+    def __init__(self, real, calls: list):
+        self.real, self.calls = real, calls
+
+    def __getattr__(self, name):
+        self.calls.append(threading.current_thread())
+        return getattr(self.real, name)
 
 
 class WindowTestCase(DownloadTestCase):
@@ -274,8 +294,55 @@ class WindowTestCase(DownloadTestCase):
             return cond()
         return wait_until(step, timeout, what)
 
+    # What the window shows is read from its widgets, not from the state behind them.
+
     def chat(self, gui) -> list[str]:
-        return gui.chat.get("1.0", "end").splitlines()[:-1]
+        """The conversation on the screen: "Ali: hello", "Me: hello | delivered", "Ali joined"."""
+        out = []
+        for message in gui.chat.shown():
+            first, _, second = message.partition("\n")
+            if match := re.fullmatch(r"\S+ +(.*)  \d\d:\d\d", first):
+                out.append(f"{match[1]}: {second}")
+            elif match := re.fullmatch(r"\d\d:\d\d  (.*)", second):
+                out.append(f"Me: {first} | {match[1]}")
+            else:
+                self.assertEqual(second, "", message)
+                out.append(first)
+        return out
+
+    def texts(self, canvas, kind) -> dict[str, str]:
+        """The texts on a canvas by the ID in their tag: "name:<ID>" or "row:<ID>"."""
+        found = {}
+        for item in canvas.find_all():
+            for tag in canvas.gettags(item):
+                if tag.startswith(kind + ":"):
+                    found[tag[len(kind) + 1:]] = canvas.itemcget(item, "text")
+        return found
+
+    def people(self, gui) -> dict[str, tuple[str, str]]:
+        """node_id -> (name, the line below it). "" is everyone."""
+        about = self.texts(gui.room, "about")
+        return {key: (name, about[key]) for key, name in self.texts(gui.room, "name").items()}
+
+    def files(self, gui) -> dict[str, tuple[str, str, str]]:
+        """file_id -> (name, size, status) of the visible lines."""
+        def text(file_id, part):
+            (item,) = [i for i in gui.files.find_withtag(part) if f"row:{file_id}" in gui.files.gettags(i)]
+            return gui.files.itemcget(item, "text")
+        return {f: tuple(text(f, part) for part in ("name", "size", "status")) for f in gui.files.places}
+
+    def title(self, gui, part="title") -> str:
+        return " ".join(gui.room.itemcget(i, "text").replace("\n", " ") for i in gui.room.find_withtag(part))
+
+    def squares(self, gui) -> list[str]:
+        return [gui.room.itemcget(i, "fill") for i in gui.room._squares]
+
+    def click(self, canvas, place) -> None:
+        """A real click into the middle of something."""
+        self.assertIn(place, canvas.places)
+        x0, y0, x1, y1 = canvas.places[place][0]
+        canvas.event_generate("<Button-1>", x=round((x0 + x1) / 2), y=round((y0 + y1) / 2))
+        canvas.update()
 
     def put(self, node, *events):
         for event in events:
@@ -293,33 +360,32 @@ class TestWindow(WindowTestCase):
         node = FakeNode()
         gui = self.window(node)
         self.put(node, joined(A, "Ali"), joined(B, "Bob"), message(A, "salam"), file_event(F1, "f.bin", [A, B]),
-                 started("t1", "f.bin", [A, B]), progress("t1", 3, 4, {A: 1, B: 2}))
+                 file_event("3" * 64, "g.bin", [B]), started("t1", "f.bin", [A, B]), progress("t1", 3, 4, {A: 1, B: 2}))
         node.shared = [shared(F2)]
         self.settle(gui, node)
-        self.assertEqual([gui.peers.item(i, "text") for i in gui.peers.get_children()], ["Ali", "Bob"])
-        self.assertEqual(gui.peers_head["text"], "Peers (2)")
-        self.assertEqual({i: (gui.files.item(i, "text"), *gui.files.item(i, "values")) for i in gui.files.get_children()},
-                         {F1: ("f.bin", "1.5 KB", "2 peers"), F2: ("mine.txt", "10 B", "you")})
-        card = gui._cards["t1"]
-        self.assertEqual((float(card.bar["value"]), card.title["text"]), (75.0, "f.bin"))
-        texts = [card._shares.itemcget(i, "text") for i in card._shares.find_all() if card._shares.type(i) == "text"]
-        self.assertEqual(texts, ["Ali: 1", "Bob: 2"])
-        colours = [card._shares.itemcget(i, "fill") for i in card._shares.find_all() if card._shares.type(i) == "rectangle"]
-        ali, bob = gui.state.peer_colour(A), gui.state.peer_colour(B)
-        self.assertNotEqual(ali, bob)
-        self.assertEqual(colours, [ali, ali, bob, bob], "bar and legend")
-        self.put(node, started("t2", "g.bin", [B]), progress("t2", 1, 4, {B: 1}))
+        self.assertEqual({k: name for k, (name, _) in self.people(gui).items()}, {"": "Everyone", A: "Ali", B: "Bob"})
+        self.assertEqual(self.people(gui)[""][1], "2 people online")
+        self.assertEqual(self.files(gui), {F1: ("f.bin", "1.5 KB", "75%"), "3" * 64: ("g.bin", "1.5 KB", "Not yet"),
+                                           F2: ("mine.txt", "10 B", "Yours")})
+        self.assertRegex(self.title(gui), "^3 of 4 pieces are here")
+        self.assertEqual(self.title(gui, "name"), "f.bin")
+        ali, bob = (gui.look.c.wires[i].colour for i in (0, 1))
+        self.assertEqual(self.squares(gui), [ali, bob, bob, gui.look.c.empty])
+        self.assertEqual(set(gui.room.cables), {A, B}, "a cable for everyone who sends")
+        self.put(node, started("t2", "g.bin", [B], "3" * 64), progress("t2", 1, 4, {B: 1}))
         self.settle(gui, node)
-        shares = gui._cards["t2"]._shares
-        self.assertEqual(shares.itemcget(shares.find_all()[0], "fill"), bob, "the same colour in every download")
-        self.assertEqual([line[7:] for line in self.chat(gui)], ["Ali joined", "Bob joined", "Ali: salam"])
+        self.assertEqual((self.title(gui, "name"), self.squares(gui)), ("g.bin", [bob, *[gui.look.c.empty] * 3]),
+                         "the new download is on the screen, and Bob has the same colour")
+        self.assertEqual(self.chat(gui), ["Ali joined", "Bob joined", "Ali: salam"])
+        self.click(gui.files, F1)
         self.put(node, done("t1", {A: 2, B: 2}), left(A, "Ali"),
                  Event("peer_status", dict(node_id=B, reachable=False, last_seen=0)))
         self.settle(gui, node)
-        self.assertEqual([(gui.peers.item(i, "text"), *gui.peers.item(i, "values")) for i in gui.peers.get_children()],
-                         [("Bob", "no answer")])
-        self.assertEqual(float(card.bar["value"]), 100.0)
-        self.assertEqual(gui.files.item(F1, "values")[1], "1 peer")
+        self.assertEqual(self.people(gui), {"": ("Everyone", "1 person online"), B: ("Bob", "Not answering")})
+        self.assertEqual(self.title(gui), "All 4 pieces are here and correct. It took 2.0 seconds.")
+        self.assertEqual(self.squares(gui), [ali, bob, bob, ali])
+        self.assertEqual(self.title(gui, "below"), "Ali sent 2 and Bob sent 2")
+        self.assertEqual(self.files(gui)[F1][2], "You have it")
         self.assertEqual(self.problems, [])
 
     def test_send(self):
@@ -328,11 +394,9 @@ class TestWindow(WindowTestCase):
         gui = self.window(node)
         self.put(node, joined(A, "Same"), joined(B, "Same"))
         self.settle(gui, node)
-        self.assertEqual(list(gui.target["values"]), [EVERYONE, "Same (aaaaaaaa)", "Same (bbbbbbbb)"])
         gui.entry.insert(0, "to all")
         gui.send_button.invoke()
-        gui.target.current(2)
-        gui.target.event_generate("<<ComboboxSelected>>")
+        self.click(gui.room, f"open:{B}")
         gui.entry.insert(0, "to B")
         gui.root.update()
         gui.entry.focus_force()
@@ -343,9 +407,10 @@ class TestWindow(WindowTestCase):
         self.pump(gui, lambda: len(node.calls) == 2, 5, "2 messages")
         self.assertEqual(node.calls, [("broadcast", "to all"), ("private", B, "to B")])
         self.put(node, acked("id-to all", A, 1.0), acked("id-to all", B, 2.0), acked("id-to B", B, 3.0))
-        self.pump(gui, lambda: "delivered, 3.0 ms" in self.chat(gui)[-1], 5, "delivered")
-        self.assertEqual([line[7:] for line in self.chat(gui)][2:],
-                         ["Me → Everyone: to all   delivered to 2 of 2, 2.0 ms", "Me → Same: to B   delivered, 3.0 ms"])
+        self.pump(gui, lambda: "delivered, 3.0 ms" in "".join(self.chat(gui)[-1:]), 5, "delivered")
+        self.assertEqual(self.chat(gui), ["Me: to B | delivered, 3.0 ms"], "only what B gets")
+        self.click(gui.room, "open:")
+        self.assertEqual(self.chat(gui), ["Same joined", "Same joined", "Me: to all | delivered to 2 of 2, 2.0 ms"])
 
     def test_private_never_becomes_public(self):
         """G11.3: if the chosen peer leaves, the next message goes to nobody instead of everyone."""
@@ -355,19 +420,19 @@ class TestWindow(WindowTestCase):
         gui.send()
         self.put(node, joined(A, "Ali"), joined(B, "Bob"))
         self.settle(gui, node)
-        gui.peers.selection_set(A)                      # a click on the peer chooses it
-        self.pump(gui, lambda: gui.target.get() == "Ali (aaaaaaaa)", 2, "Ali is chosen")
+        self.click(gui.room, f"open:{A}")               # a click on the person chooses the conversation
+        self.assertEqual(gui.chat.head["text"], "Ali")
         self.put(node, left(A, "Ali"))
         self.settle(gui, node)
-        self.assertEqual(gui.target.get(), "Ali (has left)")
+        self.assertEqual((gui.chat.head["text"], self.people(gui)[A]), ("Ali", ("Ali", "Has left")))
         gui.entry.delete(0, "end")
         gui.entry.insert(0, "secret")
         gui.send_button.invoke()
         self.settle(gui, node)
         self.assertEqual((node.calls, gui.entry.get()), ([], "secret"), "the text must stay and go nowhere")
-        errors = [line.text for line in gui.state.chat if line.kind == "error"]
-        self.assertEqual(errors, ["no peers connected, so nobody would get this message",
-                                  "Ali has left. Choose who gets your message"])
+        for key, error in ((None, "nobody is connected, so nobody would get this message"),
+                           (A, "Ali has left. Choose who gets your message")):
+            self.assertEqual([line.text for line in gui.state.conversation(key).lines if line.kind == "error"], [error])
         self.put(node, joined(A, "Ali"))                # back after a network failure
         self.settle(gui, node)
         gui.send_button.invoke()
@@ -381,21 +446,33 @@ class TestWindow(WindowTestCase):
         node.shared = [shared(F2)]
         self.put(node, joined(A, "Ali"), file_event(F1, "f.bin", [A]))
         self.settle(gui, node)
-        self.assertEqual(str(gui.download_button["state"]), "disabled")
-        for file_id, state in ((F2, "disabled"), (F1, "normal")):
-            gui.files.selection_set(file_id)
-            self.pump(gui, lambda: str(gui.download_button["state"]) == state, 2, f"button {state}")
-        gui.download_button.invoke()
+        self.assertEqual(self.title(gui, "button"), "Download from Ali", "the first file is on the screen")
+        self.click(gui.files, F2)
+        self.assertEqual((self.title(gui, "button"), self.title(gui)), ("", "You share this file. Everyone can download it."))
+        self.assertNotIn("download", gui.room.places)
+        gui.download()                                  # a double click on an own file
+        self.assertEqual(node.calls, [])
+        self.click(gui.files, F1)
+        self.click(gui.room, "download")
         self.assertEqual(node.calls, [("download", F1)])
         self.settle(gui, node)
-        self.assertEqual(gui._cards["t1"].title["text"], "f.bin", "shown at once, before the first event")
-        gui.files.selection_set(F2)
-        gui.download()                                  # a double click on an own file
+        self.assertEqual((self.title(gui), self.title(gui, "button")), ("Asking who has this file", ""),
+                         "shown at once, before the first event")
+        self.click(gui.files, F2)
+        self.put(node, started("t1", "f.bin", [A]))
+        self.settle(gui, node)
+        self.assertEqual(self.title(gui, "name"), "mine.txt", "the user looks at another file: it stays on the screen")
+        self.click(gui.files, F1)
+        gui.download()                                  # it is already running
+        self.put(node, failed("t1", "no sources"))
+        self.settle(gui, node)
+        self.assertEqual((self.title(gui), self.title(gui, "below")), ("The download did not work", "no sources"))
+        self.click(gui.room, "download")                # try again
         with mock.patch("peersync.ui.gui.filedialog.askopenfilename", side_effect=["", "D:/x/new.txt"]):
             gui.share_button.invoke()                   # cancelled
             gui.share_button.invoke()
         self.pump(gui, lambda: "sharing D:/x/new.txt" in self.chat(gui)[-1], 2, "shared")
-        self.assertEqual(node.calls, [("download", F1), ("share", "D:/x/new.txt")])
+        self.assertEqual(node.calls, [("download", F1), ("download", F1), ("share", "D:/x/new.txt")])
 
     def test_failures(self):
         """G11.3: when a Node method fails, the window says why and goes on."""
@@ -414,10 +491,8 @@ class TestWindow(WindowTestCase):
         gui.entry.insert(0, "x")
         gui.send()
         gui.share("D:/x")
-        gui.files.selection_set(F1)
-        self.pump(gui, lambda: str(gui.download_button["state"]) == "normal", 2, "chosen")
         with self.assertLogs("peersync.ui.gui", "ERROR") as logs:
-            gui.download_button.invoke()
+            self.click(gui.room, "download")
             node.events.put(Event("peer_joined", {}))   # an event without its fields
             node.events.put(joined(B, "Bob"))
             self.pump(gui, lambda: B in gui.state.peers, 2, "the next event is still handled")
@@ -425,7 +500,7 @@ class TestWindow(WindowTestCase):
         self.assertEqual([str(e) for e in self.problems], ["can't start new thread"], "the bad event is no window problem")
         self.settle(gui, node)
         text = "\n".join(self.chat(gui))
-        for expected in ("x   not sent: too long", "could not share D:/x: can't read",
+        for expected in ("Me: x | not sent: too long", "could not share D:/x: can't read",
                          "something went wrong: can't start new thread"):
             self.assertIn(expected, text)
 
@@ -438,7 +513,7 @@ class TestWindow(WindowTestCase):
         with self.assertLogs("peersync.ui.gui", "ERROR"):
             self.pump(gui, lambda: self.problems, 2, "the error is reported")
         self.put(node, joined(A, "Ali"))
-        self.pump(gui, lambda: gui.peers_head["text"] == "Peers (1)", 2, "the window goes on after the error")
+        self.pump(gui, lambda: self.people(gui)[""][1] == "1 person online", 2, "the window goes on after the error")
         self.assertEqual([str(e) for e in self.problems], ["broken once"])
         self.assertIn("something went wrong: broken once", "\n".join(self.chat(gui)))
 
@@ -461,9 +536,62 @@ class TestWindow(WindowTestCase):
                 gui.root.update()
             if i % 300 == 299:
                 self.settle(gui, node)
-                expected = ["".join(gui._line_parts(line)[::2]) for line in gui.state.chat]
+                expected = [f"Me: {line.text} | {line.status}" if line.kind == "own" else f"Ali: {line.text}"
+                            if line.kind == "in" else line.text for line in gui.state.conversation(None).lines]
                 self.assertEqual(self.chat(gui), expected, f"seed 113, after {i + 1} messages")
         self.assertEqual(len(expected), MAX_CHAT_LINES)
+
+    def test_switch_conversations(self):
+        """G11.3: only the chosen conversation is shown, the others count what is new, also with dropped lines."""
+        node = FakeNode()
+        gui = self.window(node)
+        self.put(node, joined(A, "Ali"), joined(B, "Bob"), message(A, "for all"),
+                 *(message(B, f"psst {i}", private=True) for i in range(MAX_CHAT_LINES + 5)))
+        self.settle(gui, node)
+
+        everyone = ["Ali joined", "Bob joined", "Ali: for all"]
+        self.assertEqual(self.chat(gui), everyone)
+        self.assertEqual((self.people(gui)[A][1], self.people(gui)[B][1]), ("Online", f"psst {MAX_CHAT_LINES + 4}"))
+        self.assertEqual(self.texts(gui.room, "unread"), {B: "999+"})
+        self.click(gui.room, f"open:{B}")
+        psst = [f"Bob: psst {i}" for i in range(5, MAX_CHAT_LINES + 5)]
+        self.assertEqual(self.chat(gui), psst)
+        self.assertEqual(gui.chat.text.yview()[1], 1.0, "starts with the newest line")
+        self.put(node, message(A, "again for all"), message(B, "last", private=True), message(A, "own", private=True))
+        self.settle(gui, node)
+        self.assertEqual(self.chat(gui), [*psst[1:], "Bob: last"])
+        self.assertEqual(self.texts(gui.room, "unread"), {"": "1", A: "1"})
+        self.click(gui.room, "open:")
+        self.assertEqual(self.chat(gui), [*everyone, "Ali: again for all"])
+        self.click(gui.room, f"open:{B}")
+        self.put(node, left(B, "Bob"))                  # its messages can still be read
+        self.settle(gui, node)
+        self.assertEqual((gui.chat.head["text"], self.chat(gui)[-1]), ("Bob", "Bob: last"))
+        self.assertEqual(self.problems, [])
+
+    def test_unread_while_hidden(self):
+        """G11.3: a message counts as unread while the chat is covered by a page, and in the other tab of a small window."""
+        node = FakeNode()
+        gui = self.window(node)
+        self.put(node, joined(A, "Ali"), message(A, "seen"))
+        self.settle(gui, node)
+        self.click(gui.room, "speed")
+        self.assertIsNotNone(gui.speed_page)
+        self.put(node, message(A, "one"))
+        self.settle(gui, node)
+        self.assertEqual(self.texts(gui.room, "unread"), {"": "1"})
+        self.click(gui.room, "speed")                   # back
+        self.assertEqual((self.texts(gui.room, "unread"), self.chat(gui)[-1]), ({}, "Ali: one"))
+        gui.root.geometry("{}x{}".format(*gui.root.minsize()))
+        self.pump(gui, lambda: not gui.room.wide, 2, "small")
+        self.put(node, message(A, "two"))
+        self.settle(gui, node)
+        self.assertEqual(gui.tabs["chat"]["text"], "Chat (1 new)")
+        gui.tabs["chat"].invoke()
+        gui.root.update()
+        self.assertEqual((gui.tabs["chat"]["text"], self.chat(gui)[-1]), ("Chat", "Ali: two"))
+        self.assertTrue(gui.entry.winfo_viewable())
+        self.assertEqual(self.problems, [])
 
     def test_small_window(self):
         """G11.3: in the smallest window everything stays usable, and the chat still shows the newest line."""
@@ -473,73 +601,70 @@ class TestWindow(WindowTestCase):
                  *(message(A, f"message {i}") for i in range(100)))
         self.settle(gui, node)
 
-        def newest_visible():
-            return gui.chat.bbox("end-2c") is not None
+        text = gui.chat.text
 
+        def newest_visible():
+            return text.bbox("end-2c") is not None
+
+        def check_buttons(*widgets):
+            for widget in widgets:
+                self.assertTrue(widget.winfo_viewable() and widget.winfo_height() > 10, widget)
+                self.assertLessEqual(widget.winfo_rooty() + widget.winfo_height(),
+                                     gui.root.winfo_rooty() + gui.root.winfo_height())
+                self.assertLessEqual(widget.winfo_rootx() + widget.winfo_width(), gui.root.winfo_rootx() + gui.root.winfo_width())
+
+        gui.root.update()
         self.assertTrue(newest_visible())
         gui.root.geometry("{}x{}".format(*gui.root.minsize()))
         self.pump(gui, lambda: (gui.root.winfo_width(), gui.root.winfo_height()) == gui.root.minsize(), 2, "smaller")
         gui.root.update()
+        check_buttons(gui.share_button, gui.tabs["files"], gui.tabs["chat"], gui.files)
+        self.assertIn("download", gui.room.places)
+        gui.tabs["chat"].invoke()
+        gui.root.update()
+        check_buttons(gui.entry, gui.send_button, gui.tabs["files"], gui.tabs["chat"])
         self.assertTrue(newest_visible(), "hidden by the smaller window")
         self.put(node, message(A, "the last one"))
         self.settle(gui, node)
         gui.root.update()
         self.assertTrue(newest_visible(), "a new message isn't followed any more")
-        for table, column in ((gui.peers, "status"), (gui.files, "from")):
-            widths = sum(table.column(c, "width") for c in ("#0", *table["columns"]))
-            self.assertLessEqual(widths, table.winfo_width() + 1, f"the column {column!r} is cut off")
-        for widget in (gui.entry, gui.send_button, gui.download_button, gui.share_button):
-            self.assertTrue(widget.winfo_viewable() and widget.winfo_height() > 10, widget)
-            self.assertLessEqual(widget.winfo_rooty() + widget.winfo_height(),
-                                 gui.root.winfo_rooty() + gui.root.winfo_height())
         for i in range(5):                      # a busy window: several ticks before anything is drawn again
             self.put(node, *(message(A, f"tick {i} " + "word " * 150) for _ in range(20)))
             gui.root.after_cancel(gui._next_tick)       # _tick() plans the next one itself
             gui._tick()
         gui.root.update()
         self.assertTrue(newest_visible(), "lost the newest line while the window was busy")
-        gui.chat.yview_moveto(0)                # reading old messages: a new one must not scroll away
+        text.yview_moveto(0)                    # reading old messages: a new one must not scroll away
         self.put(node, message(A, "one more"))
         self.settle(gui, node)
-        self.assertEqual(gui.chat.yview()[0], 0.0)
+        self.assertEqual(text.yview()[0], 0.0)
 
-    def test_cards_are_reused(self):
-        """G11.3: the card of an old download is used again, and shows nothing of the old one."""
+    def test_file_on_the_screen(self):
+        """G11.3: a second download of the same file, and another file, show nothing of the one before."""
         node = FakeNode()
         gui = self.window(node)
-        self.put(node, joined(A, "Ali"), joined(B, "Bob"))
-        for i in range(MAX_TRANSFERS):
-            self.put(node, started(f"t{i}", f"file {i}", [A, B]), progress(f"t{i}", 1, 2, {A: 1, B: 1}))
-        self.put(node, failed("t0", "no sources"), done("t1", {A: 2}))
+        g = "3" * 64
+        self.put(node, joined(A, "Ali"), joined(B, "Bob"), file_event(F1, "f", [A, B]), file_event(g, "g", [B]),
+                 started("t1", "f", [A]), progress("t1", 1, 3, {A: 1}))
         self.settle(gui, node)
-        cards, newest = set(gui._cards.values()), gui._cards[f"t{MAX_TRANSFERS - 1}"]
-        old, empty_height = gui._cards["t0"], 1
-        self.assertGreater(int(old._shares["height"]), empty_height)
-        self.put(node, started("new", "new file", [B]))
+        ali, bob, empty = gui.look.c.wires[0].colour, gui.look.c.wires[1].colour, gui.look.c.empty
+        self.assertEqual(self.squares(gui), [ali, empty, empty])
+        self.put(node, failed("t1", "x"), started("t2", "f", [B]), progress("t2", 1, 3, {B: 1}))
         self.settle(gui, node)
-        self.assertIs(gui._cards["new"], old)
-        self.assertNotIn("t0", gui._cards)
-        self.assertEqual((old.title["text"], old.detail["text"], float(old.bar["value"]), str(old.detail["style"])),
-                         ("new file", "0%, 1.5 KB from 1 peer", 0.0, "Dim.TLabel"))
-        self.assertEqual((old._shares.find_all(), int(old._shares["height"])), ((), empty_height))
-        self.assertEqual(gui.transfers.pack_slaves()[:2], [old.frame, newest.frame], "the newest is on top")
-        self.put(node, started("new2", "new file 2", [B]), done("new2", {B: 1}))
+        self.assertEqual(self.squares(gui), [bob, empty, empty], "the second try starts with empty squares")
+        self.assertEqual((self.title(gui, "button"), gui.room._flying), ("", []), "old pieces don't move here")
+        self.put(node, started("t3", "g", [B], g), progress("t3", 5, 6, {B: 5}))
         self.settle(gui, node)
-        self.assertEqual(set(gui._cards.values()), cards, "no new card was made")
-
-        def check_visible(what):
-            self.settle(gui, node)
-            self.assertEqual(len(gui._cards), MAX_TRANSFERS, what)
-            self.assertEqual({str(w) for w in gui.transfers.pack_slaves()}, {str(c.frame) for c in gui._cards.values()}, what)
-            self.assertEqual(len(gui.transfers.pack_slaves()), MAX_TRANSFERS, what)
-
-        self.put(node, *(started(f"more{i}", "f", [B]) for i in range(5)))
+        self.assertEqual((self.title(gui, "name"), self.squares(gui)), ("g", [bob] * 5 + [empty]))
+        self.click(gui.files, F1)
+        self.assertEqual((self.title(gui, "name"), self.squares(gui)), ("f", [bob, empty, empty]))
+        self.put(node, progress("t3", 6, 6, {B: 6}))    # the other one goes on meanwhile
         self.settle(gui, node)
-        self.assertGreater(len(gui._cards), MAX_TRANSFERS, "running downloads are never dropped")
-        self.put(node, *(done(t, {B: 1}) for t in list(gui.state.transfers)))
-        check_visible("the cards of dropped downloads are hidden")
-        self.put(node, *(started(f"last{i}", "f", [B]) for i in range(3)))
-        check_visible("several hidden cards are used, each for one download")
+        self.assertEqual((self.title(gui, "name"), self.files(gui)[g][2]), ("f", "100%"))
+        self.put(node, failed("t2", "x"), left(B, "Bob"), left(A, "Ali"))
+        self.settle(gui, node)
+        self.assertEqual(self.title(gui, "button"), "", "nobody is left to download from")
+        self.assertEqual(self.problems, [])
 
     def test_chat_and_downloads_take_turns(self):
         """G11.2: one tick never draws both slow parts, and while both are busy, neither has to wait long."""
@@ -550,10 +675,11 @@ class TestWindow(WindowTestCase):
         gui.root.after_cancel(gui._next_tick)           # from here on, the test decides when a tick runs
 
         def shown():
-            return len(self.chat(gui)), float(gui._cards["t1"].bar["value"])
+            return len(self.chat(gui)), self.title(gui)
 
         before, drawn = shown(), []
         for i in range(1, 11):
+            gui._last_speeds = time.monotonic()         # the time left isn't due yet
             self.put(node, message(A, f"message {i}"), progress("t1", i, 100, {A: i}))
             gui._tick()
             gui.root.after_cancel(gui._next_tick)
@@ -563,8 +689,9 @@ class TestWindow(WindowTestCase):
         self.assertEqual(sorted(drawn[:2]), ["card", "chat"])
         self.assertEqual(drawn, drawn[:2] * 5, "they take turns")
         gui._tick()
-        self.assertEqual(shown(), (1 + 10, 10.0), "nothing got lost")
-        self.assertEqual([line[7:] for line in self.chat(gui)][1:], [f"Ali: message {i}" for i in range(1, 11)])
+        self.assertEqual(shown()[0], 1 + 10, "nothing got lost")
+        self.assertRegex(self.title(gui), "^10 of 100 pieces")
+        self.assertEqual(self.chat(gui)[1:], [f"Ali: message {i}" for i in range(1, 11)])
 
     def test_full_speed_only_while_busy(self):
         """G11.7: full speed from the first waiting event until 2 s after the last work, or until the window closes."""
@@ -630,7 +757,7 @@ class TestWindow(WindowTestCase):
                 gui = self.window(node)
                 self.put(node, joined(A, "Ali"))
                 self.settle(gui, node)
-                self.assertEqual(gui.peers_head["text"], "Peers (1)")
+                self.assertEqual(self.people(gui)[""][1], "1 person online")
                 self.assertEqual(self.problems, [])
                 gui.close()
 
@@ -641,7 +768,7 @@ class TestWindow(WindowTestCase):
         gui.root.update()
         peers = [f"{i:032x}" for i in range(50)]
         events = [joined(p, f"peer {i}") for i, p in enumerate(peers)]
-        events += [started(f"t{i}", f"file {i}", peers[:8]) for i in range(100)]
+        events += [started(f"t{i}", f"file {i}", peers[:8], f"{i:064x}") for i in range(100)]
         while len(events) < 9_900:
             i, p = rng.randrange(100), rng.choice(peers)
             events.append(rng.choice((
@@ -670,10 +797,12 @@ class TestWindow(WindowTestCase):
             if len(ticks) == before:
                 redraws.append(time.perf_counter() - t0)
         self.assertGreaterEqual(len(ticks), 10_000 // EVENTS_PER_TICK)
-        self.assertEqual(set(gui.peers.get_children()), set(peers))
-        self.assertEqual(set(gui.files.get_children()), set(gui.state.files))
-        self.assertEqual(len(gui._cards), MAX_TRANSFERS)
-        self.assertEqual({float(card.bar["value"]) for card in gui._cards.values()}, {100.0})
+        self.assertEqual((set(gui.state.peers), self.people(gui)[""][1]), (set(peers), "50 people online"))
+        self.assertEqual({(t.state, t.percent) for t in gui.state.transfers.values()}, {("done", 100.0)})
+        while (rows := set(gui.files.places)) - (seen := locals().get("seen", set())):      # scroll through the whole list
+            seen |= rows
+            gui.files.scroll("scroll", 1, "pages")
+        self.assertEqual(seen, set(gui.state.files))
         self.assertEqual(self.problems, [])
         self.assertLess(max(ticks), 0.050, f"slowest ticks: {sorted(ticks)[-5:]}, slowest redraws: {sorted(redraws)[-5:]}")
 
@@ -693,9 +822,9 @@ class TestWindow(WindowTestCase):
         self.put(node, message(A, "still alive"))
         self.pump(gui, lambda: "still alive" in self.chat(gui)[-1], 1, "a message is shown meanwhile")
         self.assertLess(time.monotonic() - t0, 1)
-        self.assertIn("slow   sending…", self.chat(gui)[1])
+        self.assertEqual("Me: slow | sending…", self.chat(gui)[1])
         release.set()
-        self.pump(gui, lambda: self.chat(gui)[1].endswith("sent"), 2, "sent")
+        self.pump(gui, lambda: self.chat(gui)[1].endswith("| sent"), 2, "sent")
 
 
 class TestWithNodes(WindowTestCase):
@@ -703,26 +832,14 @@ class TestWithNodes(WindowTestCase):
     def test_only_main_thread_uses_tk(self):
         """G11.4: during a real download from 3 sources, every single Tk call comes from the main thread."""
         calls = []
-
-        class Proxy:
-            """Stands between all widgets and Tcl, and notes which thread calls."""
-
-            def __init__(self, real):
-                object.__setattr__(self, "real", real)
-
-            def __getattr__(self, name):
-                calls.append(threading.current_thread())
-                return getattr(self.real, name)
-
         nodes = self.cluster(4, hooks={i: TestHooks(delay_per_chunk_s=0.005) for i in range(3)})
         d, sources = nodes[3], nodes[:3]
         path = make_random_file(self.tmp / "f", 200 * SMALL.CHUNK_SIZE, seed=114)
         file_id = self.share_from(sources, d, path)
-        gui = self.window(d, Proxy)
-        self.pump(gui, lambda: gui.files.exists(file_id) and len(gui.state.peers) == 3, 5, "file and peers shown")
-        gui.files.selection_set(file_id)
-        gui.root.update()
-        gui.download_button.invoke()
+        gui = self.window(d, lambda real: ThreadNotes(real, calls))
+        self.pump(gui, lambda: "download" in gui.room.places and len(gui.state.peers) == 3, 5, "file and peers shown")
+        self.click(gui.files, file_id)
+        self.click(gui.room, "download")
         gui.entry.insert(0, "hello")
         gui.send_button.invoke()
         gui.share(str(make_random_file(self.tmp / "own", 5000, seed=115)))

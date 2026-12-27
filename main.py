@@ -7,59 +7,59 @@ import argparse
 import logging
 import sys
 from pathlib import Path
+from typing import Callable
 
 from peersync.app import build_node
 from peersync.config import DEFAULT_PORT
-from peersync.protocol import MAX_NAME_CHARS
+from peersync.node import Node
 from peersync.rate_limit import parse_rate
 from peersync.ui.cli import Cli
+from peersync.ui.profile import Profile, check_address, check_name, check_port, default_folder
 
 
-def port_number(text: str) -> int:
-    if not text.isascii() or not text.isdecimal() or len(text) > 5 or int(text) > 65535:
-        raise argparse.ArgumentTypeError(f"{text!r:.30} is not a port number from 0 to 65535")
-    return int(text)
-
-
-def address(text: str) -> tuple[str, int]:
-    host, colon, port = text.rpartition(":")
-    if not colon or not host or port_number(port) == 0:
-        raise argparse.ArgumentTypeError(f"{text!r:.60} is not an address like 192.168.1.5:{DEFAULT_PORT}")
-    return host, int(port)
-
-
-def node_name(text: str) -> str:
-    if not text.strip() or not text.isprintable():
-        raise argparse.ArgumentTypeError("the name must have at least one visible character and no control characters")
-    if len(text.strip()) > MAX_NAME_CHARS:
-        raise argparse.ArgumentTypeError(f"the name may have at most {MAX_NAME_CHARS} characters")
-    return text.strip()
-
-
-def upload_limit(text: str) -> float:
-    try:
-        return parse_rate(text)
-    except ValueError as e:
-        raise argparse.ArgumentTypeError(str(e)) from e     # argparse would hide the reason
+def argument(check: Callable) -> Callable:
+    """The same check for argparse. Without this, argparse would hide the reason."""
+    def convert(text: str):
+        try:
+            return check(text)
+        except ValueError as e:
+            raise argparse.ArgumentTypeError(str(e)) from e
+    return convert
 
 
 def parse_args(argv: list[str] | None) -> argparse.Namespace:
-    p = argparse.ArgumentParser(prog="main.py", description="PeerSync: LAN messages and parallel file downloads.")
-    p.add_argument("--name", required=True, type=node_name, help="the name other people see")
-    p.add_argument("--port", type=port_number, default=DEFAULT_PORT,
-                   help="port to listen on (default %(default)s; 0 = any free one)")
-    p.add_argument("--dir", required=True, type=Path, help="this node's own folder, for example nodes/A")
-    p.add_argument("--connect", type=address, metavar="HOST:PORT", help="a node that is already running")
+    p = argparse.ArgumentParser(prog="main.py", description="PeerSync: LAN messages and parallel file downloads. "
+                                "With only --ui gui, the window asks for everything it needs.")
+    p.add_argument("--name", type=argument(check_name), help="the name other people see")
+    p.add_argument("--port", type=argument(check_port), help=f"port to listen on (default {DEFAULT_PORT}; 0 = any free one)")
+    p.add_argument("--dir", type=Path, help="this node's own folder, for example nodes/A")
+    p.add_argument("--connect", type=argument(check_address), metavar="HOST:PORT", help="a node that is already running")
     p.add_argument("--host", default="0.0.0.0", help="network address to listen on (default: all)")
-    p.add_argument("--upload-limit", type=upload_limit, metavar="RATE", help="for example 500KB or 5MB per second")
+    p.add_argument("--upload-limit", type=argument(parse_rate), metavar="RATE", help="for example 500KB or 5MB per second")
     p.add_argument("--ui", choices=["cli", "gui"], default="cli", help="terminal or window (default %(default)s)")
     p.add_argument("--log-level", choices=["DEBUG", "INFO", "WARNING", "ERROR"], default="INFO")
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    start_page = args.ui == "gui" and args.name is None and args.dir is None
+    missing = [name for name, value in (("--name", args.name), ("--dir", args.dir)) if value is None]
+    if start_page:
+        if args.connect or args.upload_limit or args.port is not None:
+            p.error("--port, --connect and --upload-limit need --name and --dir too. Or leave them out: the window asks for them")
+    elif missing:
+        p.error(f"the following arguments are required: {', '.join(missing)}")
+    return args
 
 
 def fail(what: str, error: OSError | ImportError) -> int:
     print(f"error: {what}: {getattr(error, 'strerror', None) or error}", file=sys.stderr)
     return 1
+
+
+def prepare_folder(folder: Path, log_level: str) -> None:
+    """Create the node's folder with its log file. Raises OSError if that isn't possible."""
+    for name in ("shared", "downloads"):
+        (folder / name).mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(filename=folder / "node.log", encoding="utf-8", level=log_level,
+                        format="%(asctime)s %(levelname)s %(threadName)s %(name)s: %(message)s")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -73,21 +73,21 @@ def main(argv: list[str] | None = None) -> int:
             from peersync.ui.gui import Gui as Ui       # here, so the terminal version works without Tkinter
         except ImportError as e:
             return fail("this Python has no Tkinter, which the window needs. Try --ui cli", e)
+        if args.name is None:
+            return run_with_start_page(args)
     else:
         Ui = Cli
     try:
-        for folder in ("shared", "downloads"):
-            (args.dir / folder).mkdir(parents=True, exist_ok=True)
-        logging.basicConfig(filename=args.dir / "node.log", encoding="utf-8", level=args.log_level,
-                            format="%(asctime)s %(levelname)s %(threadName)s %(name)s: %(message)s")
+        prepare_folder(args.dir, args.log_level)
     except OSError as e:
         return fail(f"can't use the folder {args.dir}", e)
-    node = build_node(args.name, args.port, str(args.dir), host=args.host, upload_limit_bps=args.upload_limit)
+    port = DEFAULT_PORT if args.port is None else args.port
+    node = build_node(args.name, port, str(args.dir), host=args.host, upload_limit_bps=args.upload_limit)
     try:
         try:
             node.start()
         except OSError as e:
-            return fail(f"can't listen on {args.host}:{args.port}. Is another program using this port?", e)
+            return fail(f"can't listen on {args.host}:{port}. Is another program using this port?", e)
         if args.connect:
             try:
                 node.connect(*args.connect)
@@ -103,6 +103,36 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     finally:
         node.stop()
+
+
+def run_with_start_page(args: argparse.Namespace) -> int:
+    """The start pages ask for what the arguments don't say. Then the window opens as always."""
+    from peersync.ui.gui import Gui, open_window
+    from peersync.ui.start import StartWindow
+
+    def make_node(profile: Profile, port: int) -> Node:
+        folder = Path(profile.folder)
+        prepare_folder(folder, args.log_level)
+        node = build_node(profile.name, port, str(folder), host=args.host, upload_limit_bps=profile.upload_limit)
+        node.start()
+        return node
+
+    home = default_folder()
+    try:
+        root = open_window()
+    except OSError as e:
+        return fail("can't open a window. Try --ui cli", e)
+    start = StartWindow(root, make_node, home)
+    try:
+        node = start.run()
+        if node is not None:
+            Gui(node, root, start.profile, home).run()
+        return 0
+    except KeyboardInterrupt:
+        return 0
+    finally:
+        if start.node is not None:
+            start.node.stop()
 
 
 if __name__ == "__main__":

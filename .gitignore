@@ -18,3 +18,8 @@ bench/files/
 
 # The proposal has our names and registration numbers, and the repo is public
 *.docx
+
+# The semester report and slides are separate from this repo and stay on this computer
+Presentation and report/
+*.pptx
+PDC_*_Report.pdf

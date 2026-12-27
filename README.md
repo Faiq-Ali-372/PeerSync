@@ -34,7 +34,7 @@ There is one thread for each source, and all threads take their next chunk from 
 
 ## Requirements
 - Python 3.10 or newer (`py --version`)
-- Tkinter (included with the python.org Windows installer)
+- Tkinter for the window (included with the python.org Windows installer)
 - `matplotlib`, used only for benchmark charts: `py -m pip install matplotlib`
 
 ## Running PeerSync
@@ -46,16 +46,28 @@ py main.py --name B --port 5002 --dir nodes/B --connect 127.0.0.1:5001
 py main.py --name C --port 5003 --dir nodes/C --connect 127.0.0.1:5001
 ```
 
+This is the way to start several nodes on one computer, or the terminal version. For the window on your own computer there is an easier way, see [below](#in-a-window).
+
 On other computers, use the address of the first one, for example `--connect 192.168.1.5:5001`. The nodes then find each other by themselves. If a connection breaks, for example because the Wi-Fi drops, a node tries to connect again for about two minutes. Windows may ask once whether Python may use the network: allow it for private networks.
 
 ### In a window
-Add `--ui gui` to any of these commands. The window shows the peers, the chat, the files and the downloads:
+```
+py main.py --ui gui
+```
 
-- **Send a message:** choose the receiver next to *To:* (or click a peer), type and press Enter. The line then shows when the message was delivered.
-- **Share a file:** press *Share a file…*.
-- **Download a file:** select it and press *Download*, or double-click it. Below the progress bar, a coloured bar shows how many chunks each peer has sent.
+The first time, it asks for your name and the folder for your downloads. This profile stays on your computer; there is no account and no password. Then type the address of one person who is already online, or press *Start as the first person* and give the others your address. It is always at the bottom left of the window. From the second start on, *Join again* does it with one click.
 
-Closing the window also stops the node.
+![The window during a download from three people](docs/images/window.png)
+
+A file is a grid of squares, one for each piece. From every person who is sending, a cable runs to the file, and each square gets the colour of the person who sent that piece. So you can see how several people send one file at the same time. The squares fill in the order in which pieces arrive.
+
+- **Send a message:** click *Everyone* or a person, type and press Enter. Below the message you see when it was delivered.
+- **Share a file:** press *Share a file*.
+- **Download a file:** click it and press *Download*, or double-click it.
+- **Speed** shows whether more senders were really faster, and the message delay of each person.
+- **Settings** changes your name, port, folder and upload limit, and switches between light and dark.
+
+The profile is saved in the folder `PeerSync` in your user folder. If you add `--ui gui` to a command with `--name`, the window opens at once and uses no profile. Closing the window also stops the node.
 
 ### In the terminal
 | Command | What it does |

@@ -128,7 +128,7 @@ The contracts are the protocol (§4), Node API (§5), events (§6), data structu
 **Structure**
 - **Layers:** wire (`protocol`) → core (`connection`, `node`, `events`) → features → UI (`ui/`, `main.py`, `bench/`). A module imports only from layers **below** it. G0.3 enforces this.
 - **Features plug in:** feature modules call `node.register_handler(msg_type, fn)`. Never add `if msg_type == ...` branches for features inside `node.py`.
-- **UI never imports `socket`; only `ui/gui.py` imports `tkinter`.** The core reaches the UI only through `node.events` (`Event` objects). The GUI reads them with `root.after()`. **Never touch Tkinter from any thread except the main thread.**
+- **UI never imports `socket`; only `ui/gui.py`, `ui/widgets.py` and `ui/start.py` import `tkinter`.** The core reaches the UI only through `node.events` (`Event` objects). The GUI reads them with `root.after()`. **Never touch Tkinter from any thread except the main thread.**
 
 **Configuration**
 - **No magic numbers.** Every timeout, size and limit comes from `Settings` (`config.py`). A `Node` receives its `Settings`; modules never read globals for tunable values.
