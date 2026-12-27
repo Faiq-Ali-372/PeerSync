@@ -103,7 +103,18 @@ flowchart TD
 
 ## 5. Where the time goes
 
-Measured on the development PC (8 logical CPUs, Python 3.15.2, 2026-12-25; median of 5 runs, 256 MB held in memory). Sender and receiver shared one Python process, so real nodes in separate processes may do better.
+**The finished program** (2026-12-26): downloads of 500 MB on the development PC, on battery, every source in its own process, mean of 5 runs. All results are in [results/](../results), and the experiments are described in the plan §12.
+
+| Sources | 1 | 2 | 3 | 4 |
+|---|---|---|---|---|
+| Each source limited to 5 MB/s (E2) | 5.0 MB/s | 10.0 MB/s | 15.0 MB/s | 19.8 MB/s |
+| Speedup | 1.00 | 1.99 | 3.00 | 3.97 |
+| No limit (E1) | 342 MB/s | 436 MB/s | 494 MB/s | 502 MB/s |
+| Speedup | 1.00 | 1.27 | 1.44 | 1.46 |
+
+With slow sources, the speed grows almost exactly with their number. Without a limit, the sources and the downloader share one processor, so the speedup soon stops.
+
+**Before it was built**, a small test program measured whether the design could work. The decision records quote these numbers. Measured on the development PC (8 logical CPUs, Python 3.15.2, 2026-12-25; median of 5 runs, 256 MB held in memory). Sender and receiver shared one Python process, so the finished program, with separate processes, is faster.
 
 | What | Result |
 |---|---|
@@ -112,3 +123,5 @@ Measured on the development PC (8 logical CPUs, Python 3.15.2, 2026-12-25; media
 | One source, chunk size 64 KiB / 256 KiB / 1 MiB / 4 MiB | 140 / 176 / 237 / 290 MB/s |
 
 For comparison, 1 Gbps Ethernet carries at most about 118 MB/s of data, and laptop Wi-Fi is usually slower. So on a real network **the network link is the limit, not Python or hashing**. More sources help only while the sources' upload speed is the limit; once the downloader's own link is full, the speedup stops.
+
+What PeerSync can't do is listed under [Limitations](../README.md#limitations) in the README.

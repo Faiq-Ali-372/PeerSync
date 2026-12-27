@@ -49,11 +49,11 @@ dl{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px;margin-bl
 <section><h2>The network is the slow part, not Python</h2>
 <p>Measured on the development PC in MB per second. The Ethernet bar is the theoretical limit. Everything our code does is faster than the cable, so the design should keep the cable busy.</p>
 <div class="m" id="bars"></div>
-<p class="note" style="margin-top:14px">Median of 5 runs with 256 MB in memory. Transfers ran inside one PC and one Python process, with SHA-256 checking on.</p></section>
-<section style="border-top:1px solid var(--line)"><h2>Three choices for the group</h2>
-<dl><div><dt>Make the file ID protect the chunk list</dt><dd>Recommended. A wrong list is rejected at once, so honest computers are never blamed for bad chunks. It costs almost nothing.</dd></div>
-<div><dt>Ask for two chunks at a time</dt><dd>Recommended later. It removes the short wait between chunks: about 5% on Ethernet and 9% on Wi-Fi, by calculation. Add it once recovery works, and keep it only if it measures faster.</dd></div>
-<div><dt>Ask twice for the last chunk</dt><dd>Not recommended yet. It avoids waiting for the slowest computer at the end, but that wait is only one chunk. Measure first.</dd></div></dl></section>
+<p class="note" style="margin-top:14px">Transfers: the finished program, 500 MB, all nodes on one PC, mean of 5 runs, with SHA-256 checking on. SHA-256 alone: 256 MB in memory, median of 5 runs.</p></section>
+<section style="border-top:1px solid var(--line)"><h2>Three choices we made</h2>
+<dl><div><dt>The file ID protects the chunk list</dt><dd>Yes. A wrong list is rejected at once, so honest computers are never blamed for bad chunks. It costs almost nothing.</dd></div>
+<div><dt>Ask for two chunks at a time</dt><dd>Yes. It removes the short wait between chunks. In our benchmark on one PC, the download from three sources became 37% faster: 508 instead of 371 MB/s.</dd></div>
+<div><dt>Ask twice for the last chunk</dt><dd>No. It would avoid waiting for the slowest computer at the end, but that wait is only one or two chunks.</dd></div></dl></section>
 <script>{
 const $=i=>document.getElementById(i),N=60;
 const S=[['Join','You connect to one computer you know. It sends you the list of all the others, and you connect to them too.'],
@@ -67,8 +67,8 @@ const P=[['A',10,'--a'],['B',5,'--b'],['C',2,'--c']].map(([n,v,c])=>({n,v,c}));
 $('steps').innerHTML=S.map(s=>`<li>${s[0]}</li>`).join('');
 $('grid').innerHTML='<b></b>'.repeat(N);
 $('peers').innerHTML=P.map((p,i)=>`<div class="peer" id="p${i}" style="--p:var(${p.c})"><label for="s${i}">Computer ${p.n}<small id="v${i}"></small><input type="range" id="s${i}" min="1" max="20" value="${p.v}"></label><div class="lane" id="l${i}"></div><div class="cnt" id="c${i}"></div><button id="k${i}">Stop</button></div>`).join('');
-$('layers').innerHTML=[['Screen','Terminal or window. Shows peers, chat and progress.'],['Assembly','Creates the node and plugs the features in.'],['Features','Finding peers, chat, sharing files, parallel download.'],['Core','Listens for connections, tracks peers, passes on messages.'],['Wire','Turns messages into bytes and back. Built and tested.']].map(l=>`<div class="layer"><b>${l[0]}</b><span>${l[1]}</span></div>`).join('');
-$('bars').innerHTML=[['1 Gbps Ethernet',118,'r'],['Transfer from 1 source',226],['Transfer from 3 sources',511],['SHA-256 on 1 thread',605],['SHA-256 on 4 threads',2030]].map(b=>`<span>${b[0]}</span><div class="${b[2]||''}"><u style="width:${b[1]/2030*82}%"></u>${b[1].toLocaleString('en')}</div>`).join('');
+$('layers').innerHTML=[['Screen','Terminal or window. Shows peers, chat and progress.'],['Assembly','Creates the node and plugs the features in.'],['Features','Finding peers, chat, sharing files, parallel download.'],['Core','Listens for connections, tracks peers, passes on messages.'],['Wire','Turns messages into bytes and back.']].map(l=>`<div class="layer"><b>${l[0]}</b><span>${l[1]}</span></div>`).join('');
+$('bars').innerHTML=[['1 Gbps Ethernet',118,'r'],['Transfer from 1 source',342],['Transfer from 3 sources',494],['SHA-256 on 1 thread',605],['SHA-256 on 4 threads',2030]].map(b=>`<span>${b[0]}</span><div class="${b[2]||''}"><u style="width:${b[1]/2030*82}%"></u>${b[1].toLocaleString('en')}</div>`).join('');
 let st,wait,run=false,q,t,done,last=0;
 const cells=[...$('grid').children];
 function reset(){st=0;wait=0;t=0;done=0;q=[...Array(N).keys()];P.forEach(p=>{p.job=null;p.cnt=0;p.dead=false});cells.forEach(c=>{c.className='';c.style=''});run=false;draw()}

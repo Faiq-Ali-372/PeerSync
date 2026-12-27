@@ -7,6 +7,31 @@ Decentralized LAN messaging and **parallel multi-source chunked file sharing**, 
 
 > **Status:** under development. The current phase is shown in the Status line of the plan. The terminal version, the window version and the benchmarks work.
 
+## How it works
+Every computer runs the same program, and there is no server. All nodes are connected to each other. To download a file, a node fetches different chunks of it from several others at the same time:
+
+```mermaid
+graph LR
+  A((Node A)) <-->|control| B((Node B))
+  A <-->|control| C((Node C))
+  B <-->|control| C
+  D((Node D)) <-->|control| A
+  D <-->|control| B
+  D <-->|control| C
+  A ==>|data: chunks| D
+  B ==>|data: chunks| D
+  C ==>|data: chunks| D
+```
+
+There is one thread for each source, and all threads take their next chunk from one shared queue. So a faster source automatically delivers more, and if a source fails, the others take over its chunks.
+
+| Document | What is in it |
+|---|---|
+| [Architecture](docs/ARCHITECTURE.md) | diagrams of the network, the layers of a node, joining, and the parallel download |
+| [Decision records](docs/adr/README.md) | why it is built this way, and what we rejected |
+| [workflow.html](docs/workflow.html) | an animated download to play with. GitHub shows only its code: open the file from your copy of the project in a browser |
+| [Development plan](DEVELOPMENT_PLAN.md) | the full specification, all tests and their results |
+
 ## Requirements
 - Python 3.10 or newer (`py --version`)
 - Tkinter (included with the python.org Windows installer)
@@ -71,6 +96,28 @@ Close other programs first. Don't plug the power cable in or out during the run,
 
 The results are in `results/raw`, the charts in `results/charts`. The experiments E1–E7 are described in the plan (§12). They need about 2 GB of free space.
 
+## Limitations
+PeerSync is made for a small group in a trusted local network.
+
+**Security**
+- **No encryption.** Someone who can record the network traffic can read messages and files, private messages too.
+- **No login.** A node believes the name and ID that another program sends. So a program in the same network can pretend to be another peer and receive its private messages.
+- The SHA-256 checks make sure that you get exactly the file you selected. They don't tell you who offered it, or whether it is safe to open.
+
+**Network**
+- It works only inside one local network (IPv4), not over the internet.
+- A new node needs the address of one running node. It finds the others through that one.
+- Every node is connected to every other one, so the number of connections grows quickly with the number of nodes.
+
+**Files and messages**
+- A node shares a file only after it has all of it. Unfinished downloads aren't passed on.
+- A download that was stopped starts again from the beginning.
+- A file can have up to about 16 GB.
+- Messages aren't stored. A peer that is offline doesn't get them later.
+
+**Measurements**
+- All results so far come from one computer, with every node as its own process. Measurements with several laptops are still to come.
+
 ## Running the tests
 From the project folder:
 
@@ -87,7 +134,8 @@ The runner fails a run if any test fails, hangs past its timeout, leaves a socke
 ```
 peersync/   the application (protocol, node, features, ui/)
 tests/      gate tests, helpers.py and run_gate.py
-bench/      benchmark scripts
+bench/      benchmark scripts and the network check
+docs/       architecture, diagrams and decision records
 results/    benchmark CSVs and charts
 main.py     entry point
 ```
