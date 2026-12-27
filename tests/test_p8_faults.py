@@ -1,7 +1,9 @@
 """Gate G8: a download survives sources that die, freeze or send bad data (DEVELOPMENT_PLAN.md §10 P8)."""
 
+import contextlib
 import dataclasses
 import random
+import socket
 import threading
 import time
 import unittest
@@ -11,8 +13,8 @@ from pathlib import Path
 from unittest import mock
 
 from peersync.downloader import ChunkQueue, Download, SourceError
-from peersync.events import TRANSFER_DONE, TRANSFER_FAILED, TRANSFER_PEER_FAILED
-from peersync.protocol import CHUNK_REQUEST, ConnectionClosed, encode_frame
+from peersync.events import TRANSFER_DONE, TRANSFER_FAILED, TRANSFER_PEER_FAILED, TRANSFER_WAITING
+from peersync.protocol import CHUNK_REQUEST, MANIFEST_REQUEST, ConnectionClosed, encode_frame
 from peersync.test_hooks import TestHooks
 from tests.helpers import SMALL, DownloadTestCase, FakeSource, local_cluster, make_random_file, sha256_file, wait_until
 
@@ -73,6 +75,43 @@ class FaultTestCase(DownloadTestCase):
                 return real(msg)
 
             server._chunk = chunk
+
+    def stay_frozen(self, sources, hooks):
+        """Once a source has frozen, it stays silent on every new connection too."""
+        for i, source in enumerate(sources):
+            server, served = source._features["chunk_server"], []
+
+            def chunk(msg, real=server._chunk, hook=hooks[i], limit=hooks[i].freeze_after_n_chunks, served=served):
+                served.append(msg["index"])
+                if len(served) >= limit:
+                    hook.freeze_after_n_chunks = 0
+                return real(msg)
+
+            server._chunk = chunk
+
+    def cut_off(self, node):
+        """What happens when the Wi-Fi of this computer goes off: every connection breaks at the same time."""
+        with node.peers_lock:
+            socks = [*node._raw_socks, *(c.sock for c in node._open)]
+        for sock in socks:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+
+    def until_waiting(self, node, transfer_id) -> list:
+        """The events of this download up to and including transfer_waiting."""
+        events = []
+
+        def waiting():
+            while not node.events.empty():
+                event = node.events.get_nowait()
+                if event.data.get("transfer_id") == transfer_id:
+                    events.append(event)
+                    if event.kind in (TRANSFER_DONE, TRANSFER_FAILED, TRANSFER_WAITING):
+                        return True
+
+        wait_until(waiting, 10, "the download to wait")
+        self.assertEqual(events[-1].kind, TRANSFER_WAITING, events[-1].data)
+        return events
 
     def peer_failures(self, events) -> list[str]:
         return [e.data["node_id"] for e in events if e.kind == TRANSFER_PEER_FAILED]
@@ -208,12 +247,15 @@ class TestDeadSources(FaultTestCase):
                 d, sources = nodes[3], nodes[:3]
                 if name == "die":
                     self.kill_at(sources, self.count_served(sources), {s: 10 * (i + 1) for i, s in enumerate(sources)})
+                else:
+                    self.stay_frozen(sources, hooks)
                 file_id = self.share_from(sources, d, path)
                 t0 = time.monotonic()
                 events = self.all_events(d, d.download(file_id))
                 self.assertLess(time.monotonic() - t0, SMALL.CHUNK_TIMEOUT_S + 2)
                 self.assertEqual(events[-1].kind, TRANSFER_FAILED)
-                self.assertRegex(events[-1].data["reason"], "every source failed")
+                self.assertRegex(events[-1].data["reason"], "^nobody who has this file came back within 0.3 seconds")
+                self.assertEqual([e.kind for e in events].count(TRANSFER_WAITING), 1)
                 self.assertEqual(sorted(self.peer_failures(events)), sorted(s.node_id for s in sources))
                 self.assertEqual(self.downloads(d), [])
                 self.assertEqual([t.name for t in threading.enumerate() if t.name.startswith("worker-")], [])
@@ -257,6 +299,146 @@ class TestDeadSources(FaultTestCase):
         self.assertEqual((events[-1].kind, len(calls)), (TRANSFER_FAILED, 2))
         self.assertRegex(events[-1].data["reason"], "can't write the file: .*No space")
         self.assertEqual((self.peer_failures(events), self.downloads(nodes[2])), ([], []))
+
+
+class TestWaiting(FaultTestCase):
+
+    BACK_SOON = dataclasses.replace(SMALL, SOURCE_WAIT_S=10, SOURCE_RETRY_S=0.3, RECONNECT_WAIT_S=0.2)
+
+    def assertWrittenOnce(self, writes, path):
+        size = path.stat().st_size
+        self.assertEqual(sorted(writes), list(range(0, size, SMALL.CHUNK_SIZE)), "each chunk exactly once")
+
+    def test_all_lost_and_back(self):
+        """G8.10: both sources are cut off, twice, and come back: the rest is fetched, nothing twice, from both."""
+        nodes = self.cluster(3, settings=self.BACK_SOON, hooks={i: TestHooks(delay_per_chunk_s=0.005) for i in range(2)})
+        d, ids = nodes[2], {n.node_id for n in nodes[:2]}
+        served, writes = self.count_served(nodes[:2]), self.spy_on_writes()
+        path = make_random_file(self.tmp / "f", 299_500, seed=8100)
+        transfer_id = d.download(self.share_from(nodes[:2], d, path))
+        events, before = [], 0
+        for _ in range(2):
+            wait_until(lambda: len(served) >= before + 60, 5, "downloading")
+            self.cut_off(d)
+            events += self.until_waiting(d, transfer_id)
+            before, chunks_here = len(served), len(writes)
+            self.assertEqual(events[-1].data, {"transfer_id": transfer_id, "timeout_s": 10})
+            self.assertTrue(0 < chunks_here < 300, chunks_here)
+            status = d.transfers()[0]
+            self.assertEqual((status.state, status.done_chunks), ("running", chunks_here))
+            self.assertEqual(len(self.downloads(d)), 1, "the pieces are kept")
+        events += self.all_events(d, transfer_id)
+        self.assertCorrect(events[-1], path)
+        self.assertWrittenOnce(writes, path)
+        self.assertEqual({node_id for node_id, _ in served[before:]}, ids, "both send again")
+        self.assertEqual([e.kind for e in events].count(TRANSFER_WAITING), 2)
+        self.assertEqual(sorted(self.peer_failures(events)), sorted([*ids, *ids]))
+        self.assertEqual(sum(events[-1].data["per_peer"].values()), 300)
+
+    def test_back_as_a_new_node(self):
+        """G8.10: the only source is closed. Somebody else with the file joins: the download goes on with them."""
+        a, d = self.cluster(2, settings=self.BACK_SOON, hooks={0: TestHooks(delay_per_chunk_s=0.005)})
+        served, writes = self.count_served([a]), self.spy_on_writes()
+        path = make_random_file(self.tmp / "f", 100_000, seed=8101)
+        transfer_id = d.download(self.share_from([a], d, path))
+        wait_until(lambda: len(served) >= 30, 5, "downloading")
+        a.stop()
+        self.until_waiting(d, transfer_id)
+        first = len(writes)
+        new = self.node("again", self.BACK_SOON)
+        new.share_file(path)
+        new.connect("127.0.0.1", d.port)
+        event = self.result(d, transfer_id)
+        self.assertCorrect(event, path)
+        self.assertWrittenOnce(writes, path)
+        self.assertEqual(event.data["per_peer"], {a.node_id: first, new.node_id: 100 - first})
+
+    def test_joined_source_gets_failed_chunks(self):
+        """G8.10: a new source counts as one more to try, so a failed chunk isn't given back to the one that failed it."""
+        chunks = ChunkQueue(1, [A], 3)
+        self.assertEqual(chunks.take(A), 0)
+        chunks.failed(0, A, "bad")
+        chunks.join([B])
+        self.assertIsNone(chunks.take(A, wait=False), "B hasn't tried it yet")
+        self.assertEqual(chunks.take(B), 0)
+
+    def test_two_answers_in_a_row(self):
+        """G8.10: sources come back shortly after each other: one answer isn't enough, and the second list counts."""
+        node = self.node(settings=dataclasses.replace(SMALL, SOURCE_WAIT_S=10))
+        files = mock.Mock()
+        files.find_sources.side_effect = [[], [A], [], [A], [A, B], [C]]
+        self.assertEqual(Download(node, files, "f" * 64)._wait_for_sources(), [A, B])
+        self.assertEqual(files.find_sources.call_count, 5)
+
+    def test_time_limit_starts_again(self):
+        """G8.10: a source that loses the connection after every 4 chunks: each new chunk renews the time limit."""
+        settings = dataclasses.replace(SMALL, SOURCE_WAIT_S=0.8, SOURCE_RETRY_S=0.1)
+        a, d = self.cluster(2, settings=settings, hooks={0: TestHooks(drop_connection_after_n_chunks=4)})
+        writes, path = self.spy_on_writes(), make_random_file(self.tmp / "f", 40_000, seed=8102)
+        t0 = time.monotonic()
+        events = self.all_events(d, d.download(self.share_from([a], d, path)))
+        self.assertCorrect(events[-1], path)
+        self.assertGreater(time.monotonic() - t0, settings.SOURCE_WAIT_S, "longer than one limit, or this proves nothing")
+        self.assertWrittenOnce(writes, path)
+        self.assertEqual([e.kind for e in events].count(TRANSFER_WAITING), 9)
+        self.assertEqual(events[-1].data["failures"], {a.node_id: 9})
+
+    def test_stop_while_waiting(self):
+        """G8.11: stop() ends a download that waits, at once, and leaves nothing behind."""
+        settings = dataclasses.replace(SMALL, SOURCE_WAIT_S=60, SOURCE_RETRY_S=30)
+        a, d = self.cluster(2, settings=settings, hooks={0: TestHooks(delay_per_chunk_s=0.005)})
+        served = self.count_served([a])
+        transfer_id = d.download(self.share_from([a], d, make_random_file(self.tmp / "f", 200_000, seed=8110)))
+        wait_until(lambda: len(served) >= 20, 5, "downloading")
+        a.stop()
+        self.until_waiting(d, transfer_id)
+        t0 = time.monotonic()
+        d.stop()
+        self.assertLess(time.monotonic() - t0, 1)
+        event = self.result(d, transfer_id)
+        self.assertEqual((event.kind, event.data["reason"]), (TRANSFER_FAILED, "the node is stopping"))
+        self.assertEqual(self.downloads(d), [])
+
+    def test_bad_source_is_not_used_again(self):
+        """G8.11: after the wait, only the honest source is used, although the bad one answers too."""
+        nodes = self.cluster(3, settings=self.BACK_SOON, hooks={0: TestHooks(corrupt_probability=1.0),
+                                                              1: TestHooks(delay_per_chunk_s=0.005)})
+        bad, honest, d = nodes
+        served = self.count_served(nodes[:2])
+        path = make_random_file(self.tmp / "f", 200_000, seed=8111)
+        transfer_id = d.download(self.share_from(nodes[:2], d, path))
+        wait_until(lambda: len(served) >= 40 and d._features["downloads"].transfers()[0].done_chunks >= 20, 5, "downloading")
+        self.cut_off(d)
+        events = self.until_waiting(d, transfer_id)
+        self.assertEqual(sorted(self.peer_failures(events)), sorted([bad.node_id, honest.node_id]))
+        before = len(served)
+        wait_until(lambda: len(d.peers()) == 2, 5, "both are back")
+        event = self.result(d, transfer_id)
+        self.assertCorrect(event, path)
+        self.assertEqual({node_id for node_id, _ in served[before:]}, {honest.node_id})
+
+    def test_only_bad_sources(self):
+        """G8.11: if every source sent nonsense, waiting is pointless: the download fails at once."""
+        settings = dataclasses.replace(SMALL, SOURCE_WAIT_S=60, MAX_CHUNK_RETRIES=100)
+        data = make_random_file(self.tmp / "f", 20_000, seed=8112).read_bytes()
+        for name in ("wrong data", "not a frame"):
+            with self.subTest(name):
+                d = self.node(name, settings)
+                source = FakeSource(self, d, data)
+                honest = source.honest
+
+                def answer(msg):
+                    reply = honest(msg)
+                    if msg["type"] == MANIFEST_REQUEST:
+                        return reply
+                    return (reply[0], bytes(len(reply[1]))) if name == "wrong data" else b"\xff" * 8
+
+                source.answer = answer
+                events = self.all_events(d, d.download(source.manifest.file_id), timeout=5)
+                self.assertRegex(events[-1].data["reason"], "^nobody who has this file could send it: ")
+                self.assertNotIn(TRANSFER_WAITING, [e.kind for e in events])
+                self.assertEqual((self.peer_failures(events), self.downloads(d)), (["f" * 32], []))
+                d.stop()
 
 
 class TestBadData(FaultTestCase):

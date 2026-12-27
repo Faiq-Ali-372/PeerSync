@@ -530,6 +530,10 @@ class Room(Clickable):
                       sorted(row.per_peer.items(), key=lambda item: -item[1])])
         if row.state == "done":
             return (f"All {count} pieces are here and correct. It took {row.duration_s:.1f} seconds.", sent, ("folder", "Open folder"))
+        if row.waiting_s is not None:
+            here = f"{count} of {row.squares.pieces} pieces are here. " if row.squares is not None and row.squares.pieces else ""
+            return ("Waiting for the others to come back",
+                    f"{here}The download goes on by itself. It stops if nobody is back within {row.waiting_s / 60:g} minutes.", None)
         if row.squares is None or not row.squares.pieces:
             return "Asking who has this file", "The download starts as soon as somebody answers.", None
         total, each = row.squares.pieces, row.squares.per_square
@@ -1034,7 +1038,7 @@ class SpeedPage(Clickable):
             self.create_line(x, y, x + width, y, fill=c.line)
             row = y + p(20)
             self.tile(x, row - p(11), p(22), p(22), self.look.wire(self.state.wire(peer.node_id)), peer.name, 10)
-            delay = "No answer" if not peer.reachable else f"{peer.delay_ms:.1f} ms" if peer.delay_ms is not None else "No message yet"
+            delay = "No answer" if not peer.reachable else f"{peer.delay_ms:.1f} ms" if peer.delay_ms is not None else "None yet"
             speed = f"{now[peer.node_id]:.1f} MB/s" if peer.node_id in now else "Nothing"
             for i, text in enumerate((peer.name, peer.address, delay, speed)):
                 left = at[i] + (p(30) if i == 0 else 0)

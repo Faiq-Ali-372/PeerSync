@@ -13,7 +13,7 @@ from pathlib import Path
 
 from bench.launch import WORK, BenchError, Cluster, cluster, next_event
 from peersync.config import Settings
-from peersync.events import MESSAGE_ACKED, TRANSFER_FAILED, TRANSFER_PROGRESS
+from peersync.events import MESSAGE_ACKED, TRANSFER_FAILED, TRANSFER_PROGRESS, TRANSFER_WAITING
 
 RTT_COLUMNS = ("run_id", "timestamp", "setup", "condition", "num_peers", "seq", "rtt_ms")
 IDLE, BUSY = "idle", "during_transfer"
@@ -89,6 +89,8 @@ def _next_event(c: Cluster, transfer_id: str | None, msg_id: str | None) -> floa
             continue
         if event.kind == TRANSFER_FAILED:
             raise BenchError(f"the download failed: {d['reason']}")
+        if event.kind == TRANSFER_WAITING:              # without a download there is nothing to compare
+            raise BenchError("the download failed: all its sources are lost")
         if event.kind == TRANSFER_PROGRESS:
             if d["done_chunks"] == d["total_chunks"]:
                 return None

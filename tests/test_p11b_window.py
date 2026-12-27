@@ -25,6 +25,7 @@ from unittest import mock
 import _tkinter
 import main
 from peersync.app import build_node
+from peersync.events import Event
 from peersync.test_hooks import TestHooks
 from peersync.ui import gui as gui_module
 from peersync.ui import profile as profiles
@@ -33,9 +34,9 @@ from peersync.ui import widgets
 from peersync.ui.gui import Gui
 from peersync.ui.profile import MAX_NAME_CHARS, Profile, ProfileError
 from peersync.ui.start import JoinForm, StartWindow
-from tests.helpers import SMALL, DownloadTestCase, make_random_file, sha256_file, wait_until
+from tests.helpers import SMALL, DownloadTestCase, free_port, make_random_file, sha256_file, wait_until
 from tests.test_p11_gui import (ROOT, FakeNode, ThreadNotes, WindowTestCase, file_event, joined, message, progress, shared,
-                                started)
+                                started, waiting)
 
 SLOW_HELLO = dataclasses.replace(SMALL, HANDSHAKE_TIMEOUT_S=20)
 FILE = "profile.json"
@@ -100,6 +101,34 @@ class StartTestCase(WindowTestCase):
     def words(self, start) -> list[str]:
         start.root.update()
         return [w["text"] for w in everything(start.root) if isinstance(w, (tk.Label, tk.Button)) and w["text"]]
+
+    def run_main(self, args, driver) -> tuple[int, str]:
+        """main() with a window that nobody sees. `driver(root)` runs again and again until it returns True."""
+        self.addCleanup(gc.collect)             # Tk must be freed by the main thread, not by a thread of the next test
+        errors, failures, root = io.StringIO(), [], self.root()
+        errors.reconfigure = lambda **options: None
+
+        def drive():
+            try:
+                if driver(root):
+                    return
+            except Exception as e:              # end the program, or the test would wait forever
+                failures.append(e)
+                root.destroy()
+                return
+            root.after(20, drive)
+
+        root.after(20, drive)
+        end = root.after(20_000, root.destroy)
+        with contextlib.ExitStack() as stack:
+            for patch in (mock.patch.object(gui_module, "open_window", lambda: root), mock.patch("main.logging.basicConfig"),
+                          mock.patch("main.default_folder", lambda: self.home), mock.patch.object(sys, "stdin", None),
+                          contextlib.redirect_stderr(errors)):
+                stack.enter_context(patch)
+            code = main.main([*args, "--host", "127.0.0.1", "--ui", "gui"])
+        del end
+        self.assertEqual(failures, [])
+        return code, errors.getvalue()
 
     def silent_server(self) -> int:
         """Accepts connections, but never says anything. Returns its port."""
@@ -402,33 +431,6 @@ class TestStartPages(StartTestCase):
         self.assertNotIn(node.port, (0, a.port))
         self.assertEqual(self.problems, [])
 
-    def run_main(self, args, driver) -> tuple[int, str]:
-        """main() with a window that nobody sees. `driver(root)` runs again and again until it returns True."""
-        errors, failures, root = io.StringIO(), [], self.root()
-        errors.reconfigure = lambda **options: None
-
-        def drive():
-            try:
-                if driver(root):
-                    return
-            except Exception as e:              # end the program, or the test would wait forever
-                failures.append(e)
-                root.destroy()
-                return
-            root.after(20, drive)
-
-        root.after(20, drive)
-        end = root.after(20_000, root.destroy)
-        with contextlib.ExitStack() as stack:
-            for patch in (mock.patch.object(gui_module, "open_window", lambda: root), mock.patch("main.logging.basicConfig"),
-                          mock.patch("main.default_folder", lambda: self.home), mock.patch.object(sys, "stdin", None),
-                          contextlib.redirect_stderr(errors)):
-                stack.enter_context(patch)
-            code = main.main([*args, "--host", "127.0.0.1", "--ui", "gui"])
-        del end
-        self.assertEqual(failures, [])
-        return code, errors.getvalue()
-
     def test_main(self):
         """G11.12: the real main(): from "welcome back" to the main window, and out again."""
         a = self.node("a")
@@ -465,6 +467,169 @@ class TestStartPages(StartTestCase):
             result = self.run_main(["--name", "X", "--dir", str(self.tmp / "x"), "--port", "0"], driver)
         self.assertEqual(result, (0, ""))
         self.assertFalse(self.home.exists())
+
+
+# The real program with only `--ui gui`, in a window that nobody sees. It creates a profile if there is none, starts as
+# the first person and then says where it runs. It ends when its input is closed.
+SECOND_WINDOW = """
+import sys, threading, tkinter as tk
+import main
+from peersync.ui import gui, start, widgets
+name, port = sys.argv[1], int(sys.argv[2])
+main.DEFAULT_PORT = port
+real_window, real_gui = gui.open_window, gui.Gui
+closed = threading.Event()
+threading.Thread(target=lambda: (sys.stdin.read(), closed.set()), daemon=True).start()
+
+def everything(widget):
+    return [widget, *(w for child in widget.winfo_children() for w in everything(child))]
+
+def open_window():
+    root = real_window()
+    root.attributes("-alpha", 0.0)
+    def drive():
+        buttons = {w["text"]: w for w in everything(root) if isinstance(w, tk.Button)}
+        if "Create profile" in buttons:
+            next(w for w in everything(root) if isinstance(w, tk.Entry)).insert(0, name)
+            buttons["Create profile"].invoke()
+        elif "Start as the first person" in buttons:
+            buttons["Start as the first person"].invoke()
+            return
+        root.after(20, drive)
+    root.after(20, drive)
+    return root
+
+def Gui(node, root, profile, home):
+    window = real_gui(node, root, profile, home)
+    def watch():
+        root.after(20, watch) if not closed.is_set() else window.close()
+    watch()
+    print(home.name, node.name, node.port, node.data_dir.name, flush=True)
+    return window
+
+gui.open_window, gui.Gui = open_window, Gui
+sys.exit(main.main(["--ui", "gui", "--host", "127.0.0.1"]))
+"""
+
+
+class TestSeveralPrograms(StartTestCase):
+
+    def program(self, *args) -> subprocess.Popen:
+        env = {**os.environ, "USERPROFILE": str(self.tmp), "HOME": str(self.tmp), "PYTHONIOENCODING": "utf-8"}
+        process = subprocess.Popen([sys.executable, *args], cwd=ROOT, env=env, text=True, encoding="utf-8",
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+        def close():
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=10)
+
+        self.addCleanup(close)
+        return process
+
+    def says(self, process) -> str:
+        """The next line of its output."""
+        lines = []
+        reader = threading.Thread(target=lambda: lines.append(process.stdout.readline()), daemon=True)
+        reader.start()
+        reader.join(20)
+        if not lines or not lines[0]:
+            process.kill()
+            self.fail(f"no answer: {process.communicate(timeout=10)[1]}")
+        return lines[0].strip()
+
+    def two_ports(self) -> int:
+        """A free port, with the next one free too."""
+        for _ in range(50):
+            port = free_port()
+            with contextlib.suppress(OSError, OverflowError), socket.create_server(("127.0.0.1", port + 1)):
+                return port
+        self.fail("no two free ports next to each other")
+
+    def test_two_windows(self):
+        """G11.15: a second window is another person: own folder, profile, log and port. A killed one frees its folder."""
+        self.root().destroy()                   # skips the test without a display
+        port = str(self.two_ports())
+        first = self.program("-c", SECOND_WINDOW, "Alice", port)
+        self.assertEqual(self.says(first), f"PeerSync Alice {port} PeerSync")
+        second = self.program("-c", SECOND_WINDOW, "Bob", port)
+        self.assertEqual(self.says(second), f"PeerSync-2 Bob {int(port) + 1} PeerSync-2")
+        for folder, name in (("PeerSync", "Alice"), ("PeerSync-2", "Bob")):
+            self.assertEqual(profiles.load(self.tmp / folder).name, name)
+            self.assertTrue((self.tmp / folder / "node.log").is_file())
+        first.kill()                            # no chance to clean up
+        first.wait(10)
+        third = self.program("-c", SECOND_WINDOW, "nobody", port)
+        self.assertEqual(self.says(third), f"PeerSync Alice {port} PeerSync", "welcome back, with the first profile")
+        for process in (second, third):
+            _, errors = process.communicate(timeout=10)
+            self.assertEqual((process.returncode, errors), (0, ""))
+
+    def test_same_dir(self):
+        """G11.15: a second program with the same --dir ends with a clear message, and the first one goes on."""
+        args = [str(ROOT / "main.py"), "--name", "A", "--port", "0", "--host", "127.0.0.1", "--dir", str(self.tmp / "d")]
+        first = self.program(*args)
+        self.assertRegex(self.says(first), "PeerSync: A ")
+        log_before = (self.tmp / "d" / "node.log").read_bytes()
+        second = self.program(*args)
+        output, errors = second.communicate(timeout=20)
+        self.assertEqual((second.returncode, output), (1, ""))
+        self.assertRegex(errors, "^error: can't use the folder .*: another PeerSync on this computer is using it\n$")
+        self.assertEqual((self.tmp / "d" / "node.log").read_bytes(), log_before)
+        _, errors = first.communicate("/quit\n", timeout=20)
+        self.assertEqual((first.returncode, errors), (0, ""))
+        third = self.program(*args)
+        self.assertRegex(self.says(third), "PeerSync: A ")
+        third.communicate("/quit\n", timeout=20)
+        self.assertEqual(third.returncode, 0, "the folder is free again")
+
+    def test_own_home(self):
+        """G11.15: the first free folder is taken. If none can be created, the start page explains it later."""
+        homes = [profiles.own_home(self.home) for _ in range(3)]
+        for _, _, lock in homes:
+            self.addCleanup(lock.close)
+        self.assertEqual([(home.name, before) for home, before, _ in homes], [("home", 0), ("home-2", 1), ("home-3", 2)])
+        with self.assertRaisesRegex(profiles.FolderInUse, "another PeerSync"):
+            profiles.lock_folder(self.home, "window.lock")
+        homes[1][2].close()
+        home, before, lock = profiles.own_home(self.home)
+        self.addCleanup(lock.close)
+        self.assertEqual((home.name, before), ("home-2", 1), "the closed one is free")
+        (self.tmp / "file").write_text("x")
+        self.assertEqual(profiles.own_home(self.tmp / "file"), (self.tmp / "file", 0, None))
+
+    def test_try_again_after_a_failed_start(self):
+        """G11.15: the port was in use, then another one is taken: our own lock doesn't stop the second attempt."""
+        a = self.node("a")
+        profiles.save(Profile("Omar", str(self.tmp / "o"), port=a.port), self.home)
+        seen = []
+
+        def driver(root):
+            buttons = {w["text"]: w for w in everything(root) if isinstance(w, tk.Button)}
+            if "Use another free port" in buttons and len(seen) == 1:
+                seen.append("port")
+                buttons["Use another free port"].invoke()
+            elif "Start as the first person" in buttons and not seen:
+                seen.append("start")
+                buttons["Start as the first person"].invoke()
+            elif "Send" in buttons:
+                with self.assertRaises(profiles.FolderInUse):
+                    profiles.lock_folder(self.tmp / "o", "node.lock")
+                seen.append("window")
+                root.tk.call(*root.protocol("WM_DELETE_WINDOW").split())
+                return True
+
+        locks, real = [], profiles.lock_folder
+
+        def lock_folder(folder, name):
+            locks.append(real(folder, name))
+            return locks[-1]
+
+        with mock.patch.object(profiles, "lock_folder", lock_folder), mock.patch("main.lock_folder", lock_folder), \
+                self.assertLogs("peersync.ui.start", "WARNING"):
+            self.assertEqual(self.run_main([], driver), (0, ""))
+        self.assertEqual(seen, ["start", "port", "window"])
+        self.assertEqual([lock.closed for lock in locks], [True] * 3, "the profile's folder, and the node's folder twice")
 
 
 class TestConnectFromWindow(WindowTestCase):
@@ -621,6 +786,39 @@ class TestReadable(StartTestCase):
                       and order.index(str(w)) > order.index(str(widget))]
             widget = widget.master
         return found
+
+    def test_waiting(self):
+        """G11.16: a waiting download says so and keeps its pieces. The words change with the next piece or the end."""
+        widgets.prepare_windows()
+        for percent in (100, 150):
+            with self.subTest(percent=percent), mock.patch.object(tk.Tk, "winfo_fpixels", lambda root, distance: 0.96 * percent):
+                node = FakeNode()
+                gui = self.window(node)
+                if gui.root.winfo_screenheight() < gui.look.p(600):
+                    self.skipTest("this screen is too small for this scaling")
+                size = gui.root.minsize()
+                gui.root.geometry("{}x{}".format(*size))
+                self.pump(gui, lambda: (gui.root.winfo_width(), gui.root.winfo_height()) == size, 2, "the size")
+                people = [f"{i:032x}" for i in range(2)]
+                self.put(node, *(joined(p, "Ann") for p in people), file_event("5" * 64, "f.bin", people),
+                         started("t", "f.bin", people, "5" * 64), progress("t", 1035, 2000, {people[0]: 1000, people[1]: 35}))
+                self.settle(gui, node)
+                running, squares = self.title(gui), self.squares(gui)
+                self.assertIn("1035 of 2000 pieces are here", running)
+                self.put(node, waiting("t"))
+                self.settle(gui, node)
+                expected = ("Waiting for the others to come back", "1035 of 2000 pieces are here. "
+                            "The download goes on by itself. It stops if nobody is back within 2 minutes.")
+                self.assertEqual((self.title(gui), self.title(gui, "below")), expected)
+                self.assertEqual(self.squares(gui), squares, "the pieces stay")
+                self.check(gui.root, f"waiting at {percent} %", [gui.chat])
+                self.put(node, progress("t", 1036, 2000, {people[0]: 1001, people[1]: 35}))
+                self.settle(gui, node)
+                self.assertIn("1036 of 2000 pieces are here", self.title(gui))
+                self.put(node, waiting("t"), Event("transfer_failed", dict(transfer_id="t", reason="nobody came back")))
+                self.settle(gui, node)
+                self.assertEqual((self.title(gui), self.title(gui, "below")), ("The download did not work", "nobody came back"))
+                gui.close()
 
     def test_smallest_window(self):
         """G11.14: at 800 x 600 with the longest names, on every page, no text or button is cut off or covered."""

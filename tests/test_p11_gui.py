@@ -70,6 +70,10 @@ def started(transfer_id, name, sources, file_id=F1) -> Event:
     return Event("transfer_started", dict(transfer_id=transfer_id, file_id=file_id, name=name, size=1500, sources=sources))
 
 
+def waiting(transfer_id, timeout_s=120.0) -> Event:
+    return Event("transfer_waiting", dict(transfer_id=transfer_id, timeout_s=timeout_s))
+
+
 def done(transfer_id, per_peer) -> Event:
     return Event("transfer_done", dict(transfer_id=transfer_id, path="D:/x/f.bin", duration_s=2.0, verify_s=0.1,
                                        throughput_MBps=12.34, verified=True, per_peer=per_peer, failures={}))

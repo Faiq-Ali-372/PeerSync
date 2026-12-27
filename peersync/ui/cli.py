@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from peersync.downloader import TransferStatus
 from peersync.events import (FILE_AVAILABLE, LOG, MESSAGE, MESSAGE_ACKED, PEER_JOINED, PEER_LEFT, PEER_STATUS,
                              TRANSFER_DONE, TRANSFER_FAILED, TRANSFER_PEER_FAILED, TRANSFER_PROGRESS,
-                             TRANSFER_STARTED, Event)
+                             TRANSFER_STARTED, TRANSFER_WAITING, Event)
 from peersync.file_store import RemoteFile
 from peersync.node import Node, PeerInfo
 
@@ -198,6 +198,8 @@ class EventFormatter:
             return [f"* stopped using {self._name(d['node_id'])}: {d['reason']}"]
         started = self._transfers.get(transfer_id, {})
         name = started.get("name", "the file")          # it can fail before it has started
+        if kind == TRANSFER_WAITING:
+            return [f"* {name}: waiting for the others to come back, up to {d['timeout_s']:g} seconds"]
         if kind == TRANSFER_PROGRESS:
             percent = 100 * d["done_chunks"] // max(1, d["total_chunks"])
             if percent >= 100 or percent < self._shown_percent.get(transfer_id, 0) + _PROGRESS_STEP:

@@ -345,6 +345,19 @@ class TestRtt(BenchTestCase):
         self.assertEqual(ask([progress(3), ack("m", 5)], transfer_id=None), 5, "idle: other downloads don't matter")
         with self.assertRaisesRegex(BenchError, "failed: gone"):
             ask([Event("transfer_failed", dict(transfer_id="t", reason="gone"))])
+        with self.assertRaisesRegex(BenchError, "all its sources are lost"):
+            ask([progress(1), Event("transfer_waiting", dict(transfer_id="t", timeout_s=120)), ack("m", 5)])
+
+    def test_waiting_download_does_not_count(self):
+        """G12.5: if all sources are lost, the run fails at once, although the download itself would go on later."""
+        done = Event("transfer_done", dict(transfer_id="t", path="x", duration_s=1.0))
+        node = SimpleNamespace(events=queue.Queue(), download=lambda file_id: "t")
+        for event in (Event("transfer_waiting", dict(transfer_id="other", timeout_s=120)),
+                      Event("transfer_waiting", dict(transfer_id="t", timeout_s=120)), done):
+            node.events.put(event)
+        with self.assertRaisesRegex(run_matrix.DownloadFailed, "all its sources are lost"):
+            run_matrix.download(SimpleNamespace(node=node, file_ids={"f": "x"}, sources=[]), "f")
+        self.assertEqual(node.events.get_nowait(), done, "it stopped at the event of its own download")
 
     def test_file_too_small(self):
         """G12.1: a download without a single message in it ends with an error, not in an endless loop."""

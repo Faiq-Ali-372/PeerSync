@@ -36,6 +36,8 @@ class Settings:
     MAX_PEER_FAILURES: int = 3              # bad answers in a row from one source, before it is dropped
     REQUESTS_IN_FLIGHT: int = 2             # chunks asked from one source before the first arrives (ADR 0009)
     WHO_HAS_WAIT_S: float = 1.0             # how long to collect HAVE replies
+    SOURCE_WAIT_S: float = 120              # all sources lost: fail after this long without a new chunk
+    SOURCE_RETRY_S: float = 2.0             # while waiting for a source: ask again after this long
     PROGRESS_EVENT_HZ: float = 5
     MAX_TEXT_BYTES: int = 64 * 1024         # longest chat message
     SOCKET_BUF_BYTES: int = 4 * 1024 * 1024

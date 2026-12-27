@@ -5,15 +5,23 @@ last time, and stays on this computer.
 """
 
 import dataclasses
+import errno
+import itertools
 import json
 import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
+from typing import BinaryIO
 
 from peersync.config import DEFAULT_PORT
 from peersync.protocol import MAX_NAME_CHARS
 from peersync.ui.theme import THEMES
+
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
 
 FILE_NAME = "profile.json"
 MAX_FILE_BYTES = 100_000                    # far more than a profile needs
@@ -80,6 +88,45 @@ class Profile:
 
 def default_folder() -> Path:
     return Path.home() / "PeerSync"
+
+
+class FolderInUse(OSError):
+    """Another PeerSync on this computer works in this folder."""
+
+
+def lock_folder(folder: Path, name: str) -> BinaryIO:
+    """Reserve the folder for this program, until the returned file is closed. Raises FolderInUse, or another OSError.
+
+    The operating system holds the lock, not the file itself. So it is gone as soon as the program ends,
+    also after a crash, and a file that was left behind doesn't block anyone.
+    """
+    folder.mkdir(parents=True, exist_ok=True)
+    file = open(folder / name, "ab")
+    try:
+        if os.name == "nt":
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as e:
+        file.close()
+        raise FolderInUse(errno.EBUSY, "another PeerSync on this computer is using it", str(folder)) from e
+    return file
+
+
+def own_home(first: Path) -> tuple[Path, int, BinaryIO | None]:
+    """The profile folder for this window: (folder, how many windows were open before it, lock).
+
+    Two windows with the same folder would be the same person twice, and write into the same log. So the
+    second window takes the folder with -2, and so on.
+    """
+    for before in itertools.count():
+        home = first.with_name(f"{first.name}-{before + 1}") if before else first
+        try:
+            return home, before, lock_folder(home, "window.lock")
+        except FolderInUse:
+            continue
+        except OSError:                     # the start page says what is wrong when it saves the profile
+            return home, before, None
 
 
 def load(folder: Path) -> Profile | None:

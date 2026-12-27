@@ -22,6 +22,7 @@ class TestSettingsValidation(unittest.TestCase):
         self.assertEqual((s.MAX_TEXT_BYTES, s.SOCKET_BUF_BYTES), (64 * 1024, 4 * 1024 * 1024))
         self.assertEqual((s.MAX_PEERS, s.LEAVE_WAIT_S, s.MAX_SEEN_MESSAGES, s.REQUESTS_IN_FLIGHT, s.UPLOAD_BURST_S),
                          (100, 1.0, 10_000, 2, 0.1))
+        self.assertEqual((s.SOURCE_WAIT_S, s.SOURCE_RETRY_S), (120, 2.0))
         self.assertEqual((s.RECONNECT_TRIES, s.RECONNECT_WAIT_S), (6, 2.0))
         self.assertEqual((PROTOCOL_VERSION, DEFAULT_PORT), (1, 50500))
         self.assertEqual((FAST.PING_INTERVAL_S, FAST.PEER_TIMEOUT_S, FAST.HANDSHAKE_TIMEOUT_S,

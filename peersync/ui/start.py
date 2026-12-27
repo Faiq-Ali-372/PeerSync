@@ -222,10 +222,11 @@ def _sentence(text: str) -> str:
 class StartWindow:
     """Shows the start pages until there is a running node, or the window is closed."""
 
-    def __init__(self, root: tk.Tk, make_node: Callable[[Profile, int], Node], home: Path):
+    def __init__(self, root: tk.Tk, make_node: Callable[[Profile, int], Node], home: Path,
+                 port: int = DEFAULT_PORT):
         """`make_node` creates and starts a node with this profile and port. It raises OSError if it can't.
-        `home` is the folder of the profile."""
-        self.root, self.home, self._make_node = root, home, make_node
+        `home` is the folder of the profile, `port` the one for a new profile."""
+        self.root, self.home, self._make_node, self._port = root, home, make_node, port
         self.node: Node | None = None
         self.profile: Profile | None = None
         self.finished = False               # True: go on with the main window
@@ -312,7 +313,7 @@ class StartWindow:
             return
         try:
             if self.profile is None:
-                profile = Profile(name, self.form.path)
+                profile = Profile(name, self.form.path, self._port)
             else:
                 profile = dataclasses.replace(self.profile, name=name, folder=self.form.path)
             profiles.save(profile, self.home)

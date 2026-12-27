@@ -13,7 +13,7 @@ This is the group's agreed plan for building PeerSync: the system architecture, 
 | Proposal | `PeerSync_PDC_Project_Proposal_Revised.docx` (this is the version to follow) |
 | Instructor's conditions | Parallel work: multi-threaded, chunked download from several peers. Measure throughput against number of peers and against file size. |
 | Language | Python 3.10+ (developed on 3.15). Standard library only, except `matplotlib` for charts. |
-| Status | **Gates G1–G10 are ✅**, audited 2026-12-26. P0 still needs teammates' installs. **G12 is ✅.** All automatic tests of G11 pass. **Open: G11.6**, the checklist that a person has to do. **P13 is in progress**: the network check and the benchmark for several laptops are written and tested on one PC. G13 itself needs the laptops. **P11b (the new window) is built** and its automatic tests passed 5 of 5; later the same day G11.2 and G11.13 failed on battery power (gate log). G11.6 is missing. |
+| Status | **Gates G1–G10 are ✅**, audited 2026-12-26. P0 still needs teammates' installs. **G12 is ✅.** All automatic tests of G11 pass. **Open: G11.6**, the checklist that a person has to do. **P13 is in progress**: the network check and the benchmark for several laptops are written and tested on one PC. G13 itself needs the laptops. **P11b (the new window) is built** and its automatic tests passed 5 of 5; later the same day G11.2 and G11.13 failed on battery power, and G11.2 once on mains power (gate log). G11.6 is missing. **Added 2026-12-28:** a download waits for lost sources and goes on; a second window has its own folder. |
 
 ---
 
@@ -46,7 +46,7 @@ This is the group's agreed plan for building PeerSync: the system architecture, 
 - Publish a file. Its ID is a SHA-256 hash derived from its content (§4), so any peer holding a complete copy can serve it.
 - **Parallel multi-source download:** chunks fetched from several peers at once, one worker thread per source, a shared chunk queue (dynamic load balancing)
 - A SHA-256 check for each chunk and for the whole file; a failed chunk is fetched again from another peer
-- Recovery when a source leaves in the middle of a download
+- Recovery when a source leaves in the middle of a download. If all of them are lost, the download waits for them and then goes on (as long as the program stays open)
 - Messaging and transfers run at the same time; the UI never freezes
 - An upload rate limit for each peer (needed for the experiments)
 - A peer automatically serves a file after downloading it completely
@@ -270,7 +270,8 @@ class Event:
 | `file_available` | `file_id, name, size, holders: list[node_id]` | file_store |
 | `transfer_started` | `transfer_id, file_id, name, size, sources: list[node_id]` | downloader |
 | `transfer_progress` | `transfer_id, done_chunks, total_chunks, bytes_done, per_peer: {node_id: chunks}` | downloader (at most 5 times per second) |
-| `transfer_peer_failed` | `transfer_id, node_id, reason` | downloader |
+| `transfer_peer_failed` | `transfer_id, node_id, reason` | downloader (while a download waits, not again for a source that comes back and is lost again) |
+| `transfer_waiting` | `transfer_id, timeout_s` | downloader: all sources are lost. It fails after `timeout_s` without a new chunk. The next `transfer_progress` means that it goes on |
 | `transfer_done` | `transfer_id, path, duration_s, verify_s, throughput_MBps, verified: bool, per_peer, failures: {node_id: count}` (`failures` counts bad answers and lost connections; `duration_s` starts when the sources are known, so it doesn't include the `WHO_HAS` wait, and ends at the last verified chunk; `verify_s` is the whole-file check) | downloader |
 | `transfer_failed` | `transfer_id, reason` | downloader |
 | `log` | `level, text` | anyone |
@@ -352,6 +353,8 @@ class Settings:
     MAX_PEER_FAILURES: int     = 3      # bad answers in a row from one source, before it is dropped
     REQUESTS_IN_FLIGHT: int    = 2      # chunks asked from one source before the first arrives (ADR 0009)
     WHO_HAS_WAIT_S: float      = 1.0    # how long to collect HAVE replies
+    SOURCE_WAIT_S: float       = 120    # all sources lost: fail after this long without a new chunk
+    SOURCE_RETRY_S: float      = 2.0    # while waiting for a source: ask again after this long
     PROGRESS_EVENT_HZ: float   = 5
     MAX_TEXT_BYTES: int        = 64 * 1024  # longest chat message
     SOCKET_BUF_BYTES: int      = 4 * 1024 * 1024
@@ -369,16 +372,18 @@ class Settings:
 py main.py --name A --port 5001 --dir nodes/A [--connect 127.0.0.1:5000]
            [--host 0.0.0.0] [--upload-limit 5MB] [--ui cli|gui] [--log-level INFO]
 ```
+A node locks its folder with the file `node.lock` while it runs, so a second program with the same `--dir` stops with a clear message. The operating system removes the lock when the program ends, also after a crash.
+
 From P11b on, `py main.py --ui gui` also works without `--name` and `--dir`: the start page asks for them. With `--name`, the window opens as before, without a start page and without reading or writing a profile. The terminal UI still needs both.
 
 ### The profile (P11b)
-`profile.json` in the folder `PeerSync` in the user's home folder. It isn't an account: it stays on this computer, and nothing in it proves who someone is.
+`profile.json` in the folder `PeerSync` in the user's home folder. While a first window is open, a second one on the same computer uses `PeerSync-2`, a third one `PeerSync-3`, and so on, each with its own profile, downloads and log. (`window.lock` in each folder shows that it is taken.) It isn't an account: it stays on this computer, and nothing in it proves who someone is.
 
 | Field | Meaning |
 |---|---|
 | `name` | the name others see, 1 to `MAX_NAME_CHARS` characters |
 | `folder` | this node's own folder, as `--dir`; default: the folder of the profile |
-| `port` | default `DEFAULT_PORT` |
+| `port` | default `DEFAULT_PORT`; in `PeerSync-2` one more, and so on |
 | `upload_limit` | bytes per second, or `null` |
 | `last_address` | `HOST:PORT` of the last computer that was typed in, or `null` |
 | `colours` | `"light"` or `"dark"` |
@@ -711,6 +716,7 @@ After P2, **three tracks run in parallel**: A on P3–P4, B on P5–P9, C on P10
 - [x] A worker's connection fails or times out (`CHUNK_TIMEOUT_S`) → its current chunk goes back in the queue → the worker exits → emit `transfer_peer_failed`
 - [x] Bad chunk hash → back in the queue; count failures per peer; drop the peer after `MAX_PEER_FAILURES` in a row
 - [x] Fail a chunk after `MAX_CHUNK_RETRIES`; fail the download when no workers are left
+- [x] *(added 2026-12-27 after the test with two PCs, approved by the user)* **Wait and continue:** if all sources are lost, keep the chunks, emit `transfer_waiting` and ask `WHO_HAS` every `SOURCE_RETRY_S`. When two answers in a row name a source, start new workers for the chunks that are missing. Fail after `SOURCE_WAIT_S` without a new chunk. A source that was dropped for bad answers is never used again; if there are only such sources, fail at once
 - [x] Every chunk is written exactly once. A late reply for a chunk that was already re-queued and completed is thrown away
 - [x] Test hooks: `drop_connection_after_n_chunks`, `freeze_after_n_chunks`, `corrupt_probability` (with a seed)
 - [x] `tests/test_p8_faults.py`
@@ -720,13 +726,15 @@ After P2, **three tracks run in parallel**: A on P3–P4, B on P5–P9, C on P10
 |---|---|---|
 | G8.1 `[fault]` | **Source killed at 30%, 50% and 90%** | 1 of 3 sources is killed at each point (separate runs). The download completes, the SHA-256 matches, and that source's unfinished chunk is fetched again |
 | G8.2 `[fault]` | Sources die one by one | Of 3 sources, 2 are killed one after another. The last one finishes the file correctly |
-| G8.3 `[fault]` | **All sources die** | `transfer_failed` within `CHUNK_TIMEOUT_S + 2 s`, the `.part` file is deleted, and no thread hangs |
+| G8.3 `[fault]` | **All sources die** and none comes back | `transfer_failed` within `CHUNK_TIMEOUT_S + SOURCE_WAIT_S + 2 s` (one more `CHUNK_TIMEOUT_S` if they still answer `WHO_HAS` but send nothing), the `.part` file is deleted, and no thread hangs. *Before 2026-12-27: `CHUNK_TIMEOUT_S + 2 s`, because a download didn't wait* |
 | G8.4 `[bad-input]` | Always-corrupt source | 1 of 3 sources corrupts every chunk. It is dropped after `MAX_PEER_FAILURES`, the file is still correct, and the failures are counted in `transfer_done` |
 | G8.5 `[bad-input]` | Sometimes-corrupt source | Every source corrupts 10% of its chunks (fixed seed). The download completes correctly |
 | G8.6 `[fault]` | **Frozen source** | A source accepts requests and never replies. Its chunk times out after `CHUNK_TIMEOUT_S`, is re-queued and fetched elsewhere, and the download completes |
 | G8.7 `[fault]` | A chunk nobody can serve | Every source refuses chunk 7. After `MAX_CHUNK_RETRIES` the download fails, with a reason naming chunk 7. No endless retry loop |
 | G8.8 `[race]` | **Late duplicate reply** | A frozen source unfreezes and replies *after* its chunk was re-fetched elsewhere. The chunk is written once, the counters stay consistent, and the file is correct |
-| G8.9 `[race]` | Repeated chaos | G8.1, G8.6 and G8.8 each run **20 times in a row** without one failure |
+| G8.9 `[race]` | Repeated chaos | G8.1, G8.6, G8.8 and G8.10 each run **20 times in a row** without one failure |
+| G8.10 `[fault]` | **All sources lost, then back** | Both sources are cut off in the middle and come back: exactly one `transfer_waiting`, then the download completes, the SHA-256 matches, every chunk is written exactly once, and both sources send again. The same if a source comes back as a new node, and if the sources are lost twice |
+| G8.11 `[fault]` | Waiting ends | `stop()` while waiting ends the download within 1 s. A source that was dropped for bad answers is not used again. Sources that come back but never send anything don't keep the download alive for longer than G8.3 allows |
 
 **After gate G8** ([ADR 0009](docs/adr/0009-two-chunk-requests-in-flight-per-source.md)): add a setting for the number of chunk requests in flight per source, measure 1 against 2 (E7), and keep 2 only if it is faster. *Done 2026-12-26: 2 is faster and is now the default (`REQUESTS_IN_FLIGHT`).*
 
@@ -828,6 +836,7 @@ The look was agreed on 2026-12-27: the "cable version" in soft yellow. The idea:
 - [x] Speed page and settings page
 - [x] Our font, the logo as window icon, the colour of the title bar. Without them (other systems, missing files) the window uses what is there
 - [x] README: new pictures and the start without `--name`
+- [x] *(added 2026-12-27, approved by the user)* A folder of its own for a second window, a lock on every node's folder, and the words for a waiting download
 
 **Gate G11, new tests** (G11.1–G11.7 stay. G11.1 and G11.3 expect conversations instead of one mixed chat; no limit changes)
 | ID | Test | Pass criteria |
@@ -837,6 +846,8 @@ The look was agreed on 2026-12-27: the "cable version" in soft yellow. The idea:
 | G11.10 `[race]` | Conversations | 5,000 random events with a fixed seed: every message is in exactly the right conversation, and the unread counts are exact. If the chosen person leaves while a message is being typed, it is sent to nobody else |
 | G11.11 `[bad-input]` | Profile | No file, half a file, wrong types, a name that is too long, an unknown field, a folder that can't be written: always a clear message or the start page, never a traceback. If saving fails halfway, the old profile is still complete |
 | G11.12 `[fault]` | Start pages | In a real window with real nodes: create a profile and join; an address without an answer shows a message, and the window doesn't freeze meanwhile; start as the first person; welcome back; `--name` skips the pages |
+| G11.15 `[fault]` | Two windows on one PC | Two real programs started with only `--ui gui` use different folders, profiles, logs and ports. When the first one is killed, its folder is free again. Two programs with the same `--dir`: the second one ends with exit code 1 and a clear message, and the first one goes on |
+| G11.16 | Waiting is visible | While a download waits, the window says so and keeps showing the pieces that are here; with the next piece, or at the end, the words change |
 | G11.13 `[stress]` | **Animation and load** | A real download from 3 people with 2,000 pieces, 10 people in the panel and 500 chat messages at the same time: no tick and no animation step takes more than 50 ms, and the file is correct |
 | G11.14 | Readable | Every pair of text and background colour in light and dark has a contrast of at least 4.5:1. At 800 × 600 with the longest names, no text or button is cut off or covered. Without the font files, the window opens with Segoe UI |
 
@@ -984,6 +995,7 @@ Record every gate result here. A phase is closed only when its row shows ✅.
 | G11, new window (P11b) | 2026-12-27 | none yet | Claude | G0–G10 and G13 once, in three lanes; G12 once, alone. After the last changes, which were in the window only: `run_gate --only G0 --repeat 5`, then `--only G11 --repeat 5`, alone | Automatic tests PASS: G0 5/5 (ran=46), G11 5/5 (ran=60), the others once (ran=15 + 35 + 34 + 18 + 24 + 26 + 18 + 21 + 11 + 19 + 29 + 20), failures=0 errors=0 skipped=0. **Not closed: G11.6 (checklist) is open** | 61/61 deliberate bugs caught. Race check of the new threaded code: nothing found. The window tests also pass on Python 3.10.11 with Tk 8.6 (this PC has Tk 9.0); G0–G10, G12 and G13 were not run there. Real run: 200 MB from two other programs at 25 MB/s each: 50.7 MB/s, 100 pieces from each, slowest tick 10.8 ms |
 | G13 | 2026-12-27 | none yet | Claude | `run_gate --only G13 --repeat 5` next to `--only G0 --repeat 5`; then `--only G12 --repeat 5`; then G11 once; then G1–G10 once, in three lanes; G5 again `--repeat 5` after its fix | **Open.** G13.7 and the program for G13.1 are tested on one PC: G13 PASS 5/5 (ran=20 failures=0 errors=0 skipped=0), G0 5/5 (46), G12 5/5 (29), G1–G11 PASS once each | 57/57 deliberate bugs caught. G13.1–G13.6 need the laptops. **G5 first failed:** a G5.7 test hung. Cause: the test stopped reading after 100 answers; if these overtook the last large messages, the sender waited for ever (54 of 362 runs under load). Fixed in the test, which now also requires all 20 messages: 0 of 2,066 failed |
 | Three fixes after an audit | 2026-12-27 | none yet | Claude | All gates once: G0 + G1 + G3, G2 + G4 + G13, G5 + G6 and G8 + G10 side by side; then G7 and G9; then G12; then G11. Then `--only G5.7`, `--only G7.7 --only G7.12` and `--only G13.1`, each `--repeat 10` | G0–G10, G12 and G13 PASS (ran=95 + 74 + 51 + 40 + 20 + 11 + 29 = 320, failures=0 errors=0 skipped=0); 10/10 each. **G11 FAIL (ran=60 failures=1): G11.13** | 4 new tests, 14/14 deliberate bugs caught. Fixed: a source behind a firewall is reported as such (G7.12); a deleted or edited file isn't offered any more (G5.7, G7.7). Tested for the first time: `own_addresses()` (G13.1). **G11.13 is open:** slowest tick 97 ms, limit 50. Not caused by these fixes: on battery it failed 4 of 4 with them and 4 of 4 without. Before the commit, all gates once more, on battery: G0–G10, G12 and G13 PASS; G11 FAIL (ran=60 failures=2): G11.2 66 ms and G11.13 80 ms. To do: run it on mains power with other programs closed |
+| Wait and continue, second window (P8, P11b) | 2026-12-28 | none yet | Claude | G0–G10 and G13 once, in three lanes; G12 once, alone; G11 once, alone. Also `--only G0` and `--only G8`, each `--repeat 5`; `--only G8.1`, `G8.6`, `G8.8` and `G8.10`, each `--repeat 20`; `--only G11.15 --only G11.16 --repeat 5` | All gates PASS (ran=46 + 15 + 35 + 34 + 18 + 25 + 26 + 20 + 29 + 11 + 19 + 65 + 30 + 21 = 394, failures=0 errors=0 skipped=0); 5/5 and 20/20 each. **G11 did not reach 5 of 5:** in an earlier run G11.2 needed 53 ms for one tick (limit 50) | Reason: in the test with two PCs, the Wi-Fi of the downloading PC was off for about a minute and the download failed. 25/25 deliberate bugs caught. Race check of the new code: nothing found. Also tested on Python 3.10.11. G6.8 now measures when the source is given up, with the same limit, because the download itself may wait longer. Benchmarks: a run that lost all its sources fails at once (G13.7 found this). G11.2 and G11.13 still depend on what else the PC is doing: with a browser and an editor open, the version before this change was over 50 ms in 2 of 4 runs of G11.13, and this one too. On Python 3.10, `test_place_on_the_screen` fails if another window test ran before it, also before this change |
 
 ---
 
@@ -1014,6 +1026,7 @@ Details of the values:
 - `run_id` starts with the experiment: `E2-20261226-211002-021`. For E7 it also has the number of requests in flight (`E7-1-…`, `E7-2-…`), which has no column of its own.
 - `upload_limit_bps` is one number for all sources, and 0 means no limit. In `hetero` mode it is a JSON string like `chunks_per_peer`, with the limit of each source.
 - `peer_failures` is the total number of bad answers and lost connections.
+- A download that has to wait because all its sources are lost (`transfer_waiting`) doesn't count: the run fails at once, because the pause would be measured as download time.
 - E4 uses 5 MB/s per source, so it can be compared with the same run in E2.
 
 Measuring conditions: the sources are separate processes. The experiments take turns, so all of them run once, then all a second time, and so on. In experiments with a limit, `UPLOAD_BURST_S` is 0.02, or the head start of 0.1 s would look like a higher speed for small files. The benchmark asks Windows for full speed, and it stops if the power cable is plugged in or out, because the two conditions can't be compared.

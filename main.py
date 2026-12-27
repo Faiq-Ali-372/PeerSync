@@ -7,14 +7,14 @@ import argparse
 import logging
 import sys
 from pathlib import Path
-from typing import Callable
+from typing import BinaryIO, Callable
 
 from peersync.app import build_node
 from peersync.config import DEFAULT_PORT
 from peersync.node import Node
 from peersync.rate_limit import parse_rate
 from peersync.ui.cli import Cli
-from peersync.ui.profile import Profile, check_address, check_name, check_port, default_folder
+from peersync.ui.profile import Profile, check_address, check_name, check_port, default_folder, lock_folder, own_home
 
 
 def argument(check: Callable) -> Callable:
@@ -54,12 +54,21 @@ def fail(what: str, error: OSError | ImportError) -> int:
     return 1
 
 
-def prepare_folder(folder: Path, log_level: str) -> None:
-    """Create the node's folder with its log file. Raises OSError if that isn't possible."""
-    for name in ("shared", "downloads"):
-        (folder / name).mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(filename=folder / "node.log", encoding="utf-8", level=log_level,
-                        format="%(asctime)s %(levelname)s %(threadName)s %(name)s: %(message)s")
+def prepare_folder(folder: Path, log_level: str) -> BinaryIO:
+    """Create the node's folder with its log file. Raises OSError if that isn't possible.
+
+    Returns the lock of the folder. While it is open, no other program can use this folder.
+    """
+    lock = lock_folder(folder, "node.lock")
+    try:
+        for name in ("shared", "downloads"):
+            (folder / name).mkdir(parents=True, exist_ok=True)
+        logging.basicConfig(filename=folder / "node.log", encoding="utf-8", level=log_level,
+                            format="%(asctime)s %(levelname)s %(threadName)s %(name)s: %(message)s")
+    except OSError:
+        lock.close()
+        raise
+    return lock
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -78,9 +87,14 @@ def main(argv: list[str] | None = None) -> int:
     else:
         Ui = Cli
     try:
-        prepare_folder(args.dir, args.log_level)
+        lock = prepare_folder(args.dir, args.log_level)
     except OSError as e:
         return fail(f"can't use the folder {args.dir}", e)
+    with lock:
+        return run_node(args, Ui)
+
+
+def run_node(args: argparse.Namespace, Ui: Callable) -> int:
     port = DEFAULT_PORT if args.port is None else args.port
     node = build_node(args.name, port, str(args.dir), host=args.host, upload_limit_bps=args.upload_limit)
     try:
@@ -110,20 +124,25 @@ def run_with_start_page(args: argparse.Namespace) -> int:
     from peersync.ui.gui import Gui, open_window
     from peersync.ui.start import StartWindow
 
+    home, windows_before, home_lock = own_home(default_folder())
+    locks = [home_lock, None]               # of the profile's folder and of the node's folder
+
     def make_node(profile: Profile, port: int) -> Node:
         folder = Path(profile.folder)
-        prepare_folder(folder, args.log_level)
+        if locks[1] is not None:            # from an attempt that failed, for example because of the port
+            locks[1].close()
+        locks[1] = prepare_folder(folder, args.log_level)
         node = build_node(profile.name, port, str(folder), host=args.host, upload_limit_bps=profile.upload_limit)
         node.start()
         return node
 
-    home = default_folder()
+    start = None
     try:
-        root = open_window()
-    except OSError as e:
-        return fail("can't open a window. Try --ui cli", e)
-    start = StartWindow(root, make_node, home)
-    try:
+        try:
+            root = open_window()
+        except OSError as e:
+            return fail("can't open a window. Try --ui cli", e)
+        start = StartWindow(root, make_node, home, DEFAULT_PORT + windows_before)
         node = start.run()
         if node is not None:
             Gui(node, root, start.profile, home).run()
@@ -131,8 +150,11 @@ def run_with_start_page(args: argparse.Namespace) -> int:
     except KeyboardInterrupt:
         return 0
     finally:
-        if start.node is not None:
+        if start is not None and start.node is not None:
             start.node.stop()
+        for lock in locks:
+            if lock is not None:
+                lock.close()
 
 
 if __name__ == "__main__":

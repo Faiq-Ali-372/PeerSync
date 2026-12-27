@@ -15,7 +15,7 @@ from unittest import mock
 
 from peersync.connection import close_socket
 from peersync.downloader import clean_name, create_part, set_size
-from peersync.events import TRANSFER_DONE, TRANSFER_FAILED, TRANSFER_STARTED
+from peersync.events import TRANSFER_DONE, TRANSFER_FAILED, TRANSFER_PEER_FAILED, TRANSFER_STARTED
 from peersync.manifest import MAX_CHUNKS, build_manifest, chunk_range, file_sha256, manifest_id, verify_chunk
 from peersync.protocol import (CHUNK_DATA, CHUNK_ERROR, CHUNK_REQUEST, ERROR, FILE_ANNOUNCE, HELLO, MANIFEST,
                                MANIFEST_REQUEST, PING, ConnectionClosed, encode_frame, make_msg, recv_frame,
@@ -423,9 +423,15 @@ class TestFaults(DownloadTestCase):
             for bad_type in (MANIFEST_REQUEST, CHUNK_REQUEST):
                 with self.subTest(name, on=bad_type):
                     source.answer = lambda msg: reply if msg["type"] == bad_type else source.honest(msg)
-                    t0 = time.monotonic()
-                    self.assertFails(b, source.manifest.file_id, "timed out|too long", timeout=5)
-                    self.assertAlmostEqual(time.monotonic() - t0, SMALL.CHUNK_TIMEOUT_S, delta=0.5)
+                    t0 = time.time()
+                    events = self.all_events(b, b.download(source.manifest.file_id), timeout=5)
+                    # The source is given up at this moment. After that, the download may still wait for others.
+                    given_up = next(e for e in events if e.kind == TRANSFER_PEER_FAILED)
+                    self.assertAlmostEqual(given_up.ts - t0, SMALL.CHUNK_TIMEOUT_S, delta=0.5)
+                    self.assertEqual(events[-1].kind, TRANSFER_FAILED)
+                    self.assertRegex(events[-1].data["reason"], "timed out|too long")
+                    self.assertEqual(self.downloads(b), [], "a failed download left a file behind")
+                    wait_until(lambda: not b._raw_socks, 2, "data connection closed")
                     for sock in list(source.socks):
                         close_socket(sock)
 

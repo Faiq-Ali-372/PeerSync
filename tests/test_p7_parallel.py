@@ -315,7 +315,7 @@ class TestEdges(ParallelTestCase):
                     self.assertEqual(Path(events[-1].data["path"]).read_bytes(), data)
                 else:
                     self.assertEqual(events[-1].kind, TRANSFER_FAILED)
-                    self.assertRegex(events[-1].data["reason"], f"^every source failed, last: {reason}$")
+                    self.assertRegex(events[-1].data["reason"], f"^nobody who has this file could send it: {reason}$")
                     self.assertEqual(self.downloads(d), [])
                 d.stop()
 

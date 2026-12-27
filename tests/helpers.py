@@ -56,6 +56,8 @@ FAST = Settings(
     HANDSHAKE_TIMEOUT_S=1,
     CHUNK_TIMEOUT_S=1,
     WHO_HAS_WAIT_S=0.3,
+    SOURCE_WAIT_S=0.3,
+    SOURCE_RETRY_S=0.05,
 )
 
 

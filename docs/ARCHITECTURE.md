@@ -101,6 +101,8 @@ flowchart TD
   X -- no --> G
 ```
 
+**If all sources are lost**, the coordinator keeps the `.part` file and the list of missing chunks. Every 2 seconds it asks `WHO_HAS` again. After two answers in a row it starts new worker threads for the missing chunks only. It gives up 120 seconds after it started to wait, and each new chunk resets this limit. A source that was dropped for sending wrong data is never asked again.
+
 ## 5. Where the time goes
 
 **The finished program** (2026-12-26): downloads of 500 MB on the development PC, on battery, every source in its own process, mean of 5 runs. All results are in [results/](../results), and the experiments are described in the plan §12.

@@ -11,7 +11,7 @@ from typing import Callable
 
 from peersync.events import (FILE_AVAILABLE, LOG, MESSAGE, MESSAGE_ACKED, PEER_JOINED, PEER_LEFT, PEER_STATUS,
                              TRANSFER_DONE, TRANSFER_FAILED, TRANSFER_PEER_FAILED, TRANSFER_PROGRESS,
-                             TRANSFER_STARTED, Event)
+                             TRANSFER_STARTED, TRANSFER_WAITING, Event)
 from peersync.file_store import SharedFile
 from peersync.ui.cli import SHORT_ID, clean, format_size
 from peersync.ui.theme import LIGHT
@@ -137,6 +137,7 @@ class TransferRow:
     duration_s: float = field(default=0.0, compare=False)
     squares: Squares | None = field(default=None, compare=False)    # None until we know the number of pieces
     samples: deque[tuple[float, dict[str, int]]] = field(default_factory=deque, compare=False)  # (time, per_peer)
+    waiting_s: float | None = None          # all senders are lost: we wait this long for them
 
     def pieces(self, per_peer: dict[str, int], total: int, now: float) -> None:
         """Take over what a progress event says."""
@@ -206,7 +207,8 @@ class GuiState:
             PEER_JOINED: self._peer_joined, PEER_LEFT: self._peer_left, PEER_STATUS: self._peer_status,
             MESSAGE: self._message, MESSAGE_ACKED: self._acked, FILE_AVAILABLE: self._file,
             TRANSFER_STARTED: self._started, TRANSFER_PROGRESS: self._progress,
-            TRANSFER_PEER_FAILED: self._source_failed, TRANSFER_DONE: self._done, TRANSFER_FAILED: self._failed,
+            TRANSFER_PEER_FAILED: self._source_failed, TRANSFER_WAITING: self._waiting,
+            TRANSFER_DONE: self._done, TRANSFER_FAILED: self._failed,
             LOG: lambda d, at: self._add_line(ChatLine("info" if d["level"] == "info" else "error", at, "", d["text"]),
                                               self.current),
         }
@@ -431,11 +433,15 @@ class GuiState:
 
     def _progress(self, d: dict, at: str) -> None:
         row = self._transfer(d["transfer_id"])
+        row.waiting_s = None                # a piece has arrived, so somebody is back
         row.pieces(d["per_peer"], d["total_chunks"], self._now)
         row.percent = 100 * d["done_chunks"] / max(1, d["total_chunks"])
 
     def _source_failed(self, d: dict, at: str) -> None:
         self.notice(f"{self._transfer(d['transfer_id']).name}: stopped using {self.peer_name(d['node_id'])}: {d['reason']}")
+
+    def _waiting(self, d: dict, at: str) -> None:
+        self._transfer(d["transfer_id"]).waiting_s = d["timeout_s"]
 
     def _done(self, d: dict, at: str) -> None:
         row = self._transfer(d["transfer_id"])

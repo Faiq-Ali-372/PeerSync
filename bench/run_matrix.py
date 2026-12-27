@@ -26,7 +26,7 @@ from bench.make_files import FOLDER, MB, SIZES, make_file
 from bench.rtt_test import BUSY, IDLE, RTT_COLUMNS, CsvFile, measure
 from peersync.app import set_full_speed
 from peersync.config import Settings
-from peersync.events import TRANSFER_DONE, TRANSFER_FAILED, TRANSFER_PROGRESS
+from peersync.events import TRANSFER_DONE, TRANSFER_FAILED, TRANSFER_PROGRESS, TRANSFER_WAITING
 
 ROOT = Path(__file__).resolve().parent.parent
 THROUGHPUT_COLUMNS = ("run_id", "timestamp", "setup", "mode", "file_size_bytes", "chunk_size", "num_sources",
@@ -92,6 +92,8 @@ def download(c: Cluster, name: str, kill_at_half: bool = False) -> dict:
             kill_at_half = False
         elif event.kind == TRANSFER_FAILED:
             raise DownloadFailed(f"the download of {name} failed: {d['reason']}")
+        elif event.kind == TRANSFER_WAITING:            # the pause would count as download time
+            raise DownloadFailed(f"the download of {name} failed: all its sources are lost")
         elif event.kind == TRANSFER_DONE:
             Path(d["path"]).unlink()
             return d

@@ -67,7 +67,7 @@ A file is a grid of squares, one for each piece. From every person who is sendin
 - **Speed** shows whether more senders were really faster, and the message delay of each person.
 - **Settings** changes your name, port, folder and upload limit, and switches between light and dark.
 
-The profile is saved in the folder `PeerSync` in your user folder. If you add `--ui gui` to a command with `--name`, the window opens at once and uses no profile. Closing the window also stops the node.
+The profile is saved in the folder `PeerSync` in your user folder. If you open a second window on the same computer, it is a second person: it uses the folder `PeerSync-2`, with its own name, downloads and log. If you add `--ui gui` to a command with `--name`, the window opens at once and uses no profile. Closing the window also stops the node.
 
 ### In the terminal
 | Command | What it does |
@@ -138,7 +138,8 @@ PeerSync is made for a small group in a trusted local network.
 
 **Files and messages**
 - A node shares a file only after it has all of it. Unfinished downloads aren't passed on.
-- A download that was stopped starts again from the beginning.
+- If everyone who sends a file is lost, for example because the Wi-Fi is off, the download waits up to two minutes for them and then goes on. If they stay away longer, or PeerSync is closed, it starts again from the beginning.
+- People who join, or come back, during a download only help with it if everyone else who was sending is gone.
 - A file can have up to about 16 GB.
 - Messages aren't stored. A peer that is offline doesn't get them later.
 

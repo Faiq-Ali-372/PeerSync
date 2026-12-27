@@ -193,6 +193,8 @@ class TestOutput(unittest.TestCase):
              ["* downloading f (0 B) from Ann, bbbbbbbb"]),
             (events.TRANSFER_PEER_FAILED, dict(transfer_id="t", node_id=A, reason="timed out"),
              ["* stopped using Ann: timed out"]),
+            (events.TRANSFER_WAITING, dict(transfer_id="t", timeout_s=120.0),
+             ["* f: waiting for the others to come back, up to 120 seconds"]),
             (events.TRANSFER_PROGRESS, dict(transfer_id="t", done_chunks=9, total_chunks=100), []),
             (events.TRANSFER_PROGRESS, dict(transfer_id="t", done_chunks=10, total_chunks=100), ["  f: 10%"]),
             (events.TRANSFER_PROGRESS, dict(transfer_id="t", done_chunks=19, total_chunks=100), []),
@@ -399,13 +401,16 @@ class TestProgram(unittest.TestCase):
             "bad ui": ((*ok, "--ui", "web"), "invalid choice"), "unknown": ((*ok, "--foo"), "unrecognized"),
         }
 
-        def run(args):
+        def run(case):
+            # Each its own folder: they run at the same time, and a folder can have only one node.
+            number, args = case
+            args = [f"{arg}{number}" if arg == folder[1] else arg for arg in args]
             env = {**os.environ, "PYTHONIOENCODING": "utf-8"}
             return subprocess.run([sys.executable, str(ROOT / "main.py"), *args], cwd=ROOT, env=env, timeout=30,
                                   stdin=subprocess.DEVNULL, capture_output=True, encoding="utf-8")
 
         with ThreadPoolExecutor(5) as pool:
-            for (what, (_, reason)), done in zip(cases.items(), pool.map(run, [args for args, _ in cases.values()])):
+            for (what, (_, reason)), done in zip(cases.items(), pool.map(run, enumerate(args for args, _ in cases.values()))):
                 with self.subTest(what):
                     self.assertIn(done.returncode, (1, 2), done.stderr)
                     self.assertRegex(done.stderr, f"error: .*{reason}")

@@ -10,7 +10,9 @@ A worker asks for the next chunk before the current one has arrived (REQUESTS_IN
 source reads and sends it while we are still checking and writing, so neither side sits idle.
 
 When a source fails, only its unfinished chunks are lost. They go back in the queue and
-another worker fetches them. The download fails only if a chunk can't be had or no source is left.
+another worker fetches them. If all sources are lost, for example because the Wi-Fi was off for a
+moment, the coordinator keeps the chunks it has, waits until a source is back and starts new
+workers for the rest. The download fails if a chunk can't be had or nobody comes back in time.
 
 Nothing from the network is trusted. The chunk list is checked against the file ID, every
 chunk against the list, and at the end the whole file. Until then the data is in a `.part`
@@ -32,7 +34,7 @@ from typing import BinaryIO
 
 from peersync.config import Settings
 from peersync.events import (TRANSFER_DONE, TRANSFER_FAILED, TRANSFER_PEER_FAILED, TRANSFER_PROGRESS,
-                             TRANSFER_STARTED, Event)
+                             TRANSFER_STARTED, TRANSFER_WAITING, Event)
 from peersync.file_store import FileStore
 from peersync.manifest import Manifest, chunk_range, file_sha256, parse_manifest, verify_chunk
 from peersync.node import Node
@@ -144,6 +146,11 @@ class ChunkQueue:
                 self.error = SourceError(f"chunk {index} failed {self._failures[index]} times, last: {reason}")
             self._changed.notify_all()
 
+    def join(self, sources: list[str]) -> None:
+        """These sources get workers. Call it before the workers start."""
+        with self._changed:
+            self._sources.update(sources)
+
     def leave(self, source_id: str) -> None:
         """This worker has ended. Chunks that only its source could still try are free again."""
         with self._changed:
@@ -216,6 +223,9 @@ class Download:
         self._last_progress = float("-inf")
         self._failures: Counter[str] = Counter()        # source -> bad answers and lost connections
         self._last_failure = ""
+        self._bad: set[str] = set()         # sources that sent wrong data; never used again
+        self._lost: set[str] = set()        # sources whose connection was lost; they may come back
+        self._give_up_at: float | None = None           # set while we wait for a source: when to stop waiting
 
     def snapshot(self) -> TransferStatus:
         with self.lock:
@@ -286,11 +296,57 @@ class Download:
                 reason = e
                 self._count_failure(source_id, str(e))
                 self._dropped(source_id, str(e))
-        raise SourceError(f"every source failed, last: {reason}")
+        raise SourceError(f"nobody who has this file could send it: {reason}")
 
     def _fetch_chunks(self, sources: list[str], manifest: Manifest, part: Path) -> None:
-        """Start one worker per source and wait until all of them have finished."""
+        """Fetch all chunks. If every source is lost, wait for one and go on with the chunks that are missing."""
         chunks = ChunkQueue(manifest.num_chunks, sources, self.node.settings.MAX_CHUNK_RETRIES)
+        while True:
+            self._run_workers(sources, manifest, part, chunks)
+            finished = chunks.finished
+            if self.node.stopping.is_set() and not finished:
+                raise SourceError("the node is stopping")
+            if chunks.error is not None:
+                raise chunks.error
+            with self.lock:
+                if finished:
+                    self._emit_progress()   # the last one always shows the full count
+                    return
+                if not self._lost:          # nobody who could come back
+                    raise SourceError(f"nobody who has this file could send it: {self._last_failure}")
+            sources = self._wait_for_sources()
+            chunks.join(sources)
+
+    def _wait_for_sources(self) -> list[str]:
+        """All sources are lost. Ask for the file again and again until somebody answers.
+
+        The time limit counts from the last chunk that arrived. So a source that comes back but
+        sends nothing can't keep the download alive for ever.
+        """
+        settings = self.node.settings
+        with self.lock:
+            is_new, reason = self._give_up_at is None, self._last_failure
+            if is_new:
+                self._give_up_at = time.monotonic() + settings.SOURCE_WAIT_S
+            give_up_at = self._give_up_at
+        if is_new:
+            log.warning("all sources are lost, waiting for them: %s", reason)
+            self._emit(TRANSFER_WAITING, timeout_s=settings.SOURCE_WAIT_S)
+        found: list[str] = []
+        while time.monotonic() < give_up_at:
+            if self.node.stopping.wait(settings.SOURCE_RETRY_S):
+                raise SourceError("the node is stopping")
+            # Two answers in a row. Sources that were lost together come back shortly after each
+            # other, and with the first answer only one of them would be used.
+            before, found = found, [s for s in self.files.find_sources(self.status.file_id) if s not in self._bad]
+            if before and found:
+                log.info("going on with %d sources", len(found))
+                return found
+        raise SourceError(f"nobody who has this file came back within {settings.SOURCE_WAIT_S:g} seconds. "
+                          f"The connection was lost: {reason}")
+
+    def _run_workers(self, sources: list[str], manifest: Manifest, part: Path, chunks: ChunkQueue) -> None:
+        """Start one worker per source and wait until all of them have ended."""
         workers = []
         for source_id in sources:
             name = f"worker-{self.status.transfer_id[:8]}-{source_id[:8]}"
@@ -303,15 +359,6 @@ class Download:
                 chunks.leave(source_id)
         for worker in workers:
             worker.join()                   # always ends: each wait inside a worker has a limit
-        finished = chunks.finished
-        if self.node.stopping.is_set() and not finished:
-            raise SourceError("the node is stopping")
-        if chunks.error is not None:
-            raise chunks.error
-        with self.lock:
-            if not finished:
-                raise SourceError(f"every source failed, last: {self._last_failure}")
-            self._emit_progress()           # the last one always shows the full count
 
     def _work(self, source_id: str, manifest: Manifest, part: Path, chunks: ChunkQueue) -> None:
         """One worker thread: fetch chunks from one source until none are left."""
@@ -348,6 +395,7 @@ class Download:
                         chunks.failed(asked.popleft(), source_id, str(e))
                         bad_in_a_row += 1
                         if bad_in_a_row >= self.node.settings.MAX_PEER_FAILURES:
+                            self._never_again(source_id)
                             return str(e)
                         continue
                     bad_in_a_row = 0
@@ -356,6 +404,11 @@ class Download:
                     self._chunk_done(source_id, len(data))
                     chunks.done()
         except _LOST as e:
+            if isinstance(e, ProtocolError):            # it answered, but with nonsense
+                self._never_again(source_id)
+            else:
+                with self.lock:
+                    self._lost.add(source_id)
             self._count_failure(source_id, str(e))
             return str(e)
         finally:
@@ -386,15 +439,24 @@ class Download:
             self._failures[source_id] += 1
             self._last_failure = reason
 
+    def _never_again(self, source_id: str) -> None:
+        with self.lock:
+            self._bad.add(source_id)
+            self._lost.discard(source_id)
+
     def _dropped(self, source_id: str, reason: str) -> None:
-        """This source isn't used any more in this download."""
+        """This source isn't used any more, unless all are lost and it comes back."""
         if self.node.stopping.is_set():
             return                          # we closed the connection ourselves
         log.warning("dropped source %s: %s", source_id, reason)
+        with self.lock:
+            if self._give_up_at is not None and source_id not in self._bad:
+                return                      # still waiting: the user knows that nobody sends anything
         self._emit(TRANSFER_PEER_FAILED, node_id=source_id, reason=reason)
 
     def _chunk_done(self, source_id: str, size: int) -> None:
         with self.lock:                     # held for a moment only, never while fetching or writing
+            self._give_up_at = None         # not waiting any more
             self.status.done_chunks += 1
             self.status.per_peer[source_id] = self.status.per_peer.get(source_id, 0) + 1
             self._bytes_done += size
