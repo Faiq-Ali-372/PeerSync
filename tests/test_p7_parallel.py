@@ -9,6 +9,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
+from peersync.connection import close_socket
 from peersync.downloader import set_size
 from peersync.events import (MESSAGE_ACKED, TRANSFER_DONE, TRANSFER_FAILED, TRANSFER_PEER_FAILED, TRANSFER_PROGRESS,
                              TRANSFER_STARTED)
@@ -239,6 +240,22 @@ class TestEdges(ParallelTestCase):
         self.assertEqual((events[0].data["sources"], events[-1].kind), (["a" * 32], TRANSFER_DONE))
         self.assertEqual(silent.requests, [])
 
+    def test_deleted_source_file(self):
+        """G7.7: a holder that has deleted or edited its file isn't used; without another one: "no sources"."""
+        for name, change in (("deleted", lambda p: p.unlink()), ("edited", lambda p: p.write_bytes(b"new"))):
+            with self.subTest(name), local_cluster(3, self.tmp / name, settings=SMALL) as (a, b, d):
+                paths = [make_random_file(self.tmp / f"{name}-{i}", 20_000, seed=770) for i in "ab"]
+                self.assertEqual(a.share_file(paths[0]), file_id := b.share_file(paths[1]))
+                wait_until(lambda: any(f.holders == {a.node_id, b.node_id} for f in d.remote_files()), 2, "announced")
+                change(paths[0])
+                events = self.all_events(d, d.download(file_id))
+                self.assertEqual((events[0].kind, events[0].data.get("sources")), (TRANSFER_STARTED, [b.node_id]))
+                self.assertEqual((events[-1].kind, events[-1].data["failures"]), (TRANSFER_DONE, {}))
+                change(paths[1])
+                Path(events[-1].data["path"]).unlink()
+                events = self.all_events(d, d.download(file_id))
+                self.assertEqual([(e.kind, e.data.get("reason")) for e in events], [(TRANSFER_FAILED, "no sources")])
+
     def test_auto_serve(self):
         """G7.8: after D downloads a file, D is one of the sources when a new node E downloads it."""
         hooks = {i: TestHooks(delay_per_chunk_s=0.005) for i in range(3)}
@@ -278,6 +295,29 @@ class TestEdges(ParallelTestCase):
         for first in progress:
             in_one_second = [e for e in progress if first.ts <= e.ts < first.ts + 1]
             self.assertLessEqual(len(in_one_second), SMALL.PROGRESS_EVENT_HZ + 1)
+
+    def test_unreachable_source(self):
+        """G7.12: a peer that can call us, but whose firewall blocks our calls, is dropped with a clear reason."""
+        data = make_random_file(self.tmp / "f", 20_000, seed=713).read_bytes()
+        for name, blocked, others in (("asked first", "0", "12"), ("asked later", "2", "01"), ("alone", "0", "")):
+            with self.subTest(name):
+                d = self.node(name, dataclasses.replace(SMALL, CONNECT_TIMEOUT_S=0.5))
+                sources = {c: FakeSource(self, d, data, node_id=c * 32) for c in blocked + others}
+                close_socket(sources[blocked].server)       # no new connections; the control connection stays
+                events = self.all_events(d, d.download(sources[blocked].manifest.file_id))
+                port = next(p.port for p in d.peers() if p.node_id == blocked * 32)
+                reason = rf"can't connect to 127\.0\.0\.1:{port} \(.+\)\. Does the firewall there allow Python\?"
+                failed = [(e.data["node_id"], e.data["reason"]) for e in events if e.kind == TRANSFER_PEER_FAILED]
+                self.assertEqual([node_id for node_id, _ in failed], [blocked * 32])
+                self.assertRegex(failed[0][1], f"^{reason}$")
+                if others:
+                    self.assertEqual(events[-1].kind, TRANSFER_DONE, events[-1].data)
+                    self.assertEqual(Path(events[-1].data["path"]).read_bytes(), data)
+                else:
+                    self.assertEqual(events[-1].kind, TRANSFER_FAILED)
+                    self.assertRegex(events[-1].data["reason"], f"^every source failed, last: {reason}$")
+                    self.assertEqual(self.downloads(d), [])
+                d.stop()
 
     def test_wrong_manifest_from_one_source(self):
         """G7.12: the source asked first sends a wrong chunk list: only that source is dropped."""

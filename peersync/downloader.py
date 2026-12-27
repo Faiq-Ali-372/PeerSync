@@ -286,7 +286,7 @@ class Download:
                 reason = e
                 self._count_failure(source_id, str(e))
                 self._dropped(source_id, str(e))
-        raise SourceError(f"no source sent the right chunk list: {reason}")
+        raise SourceError(f"every source failed, last: {reason}")
 
     def _fetch_chunks(self, sources: list[str], manifest: Manifest, part: Path) -> None:
         """Start one worker per source and wait until all of them have finished."""

@@ -32,6 +32,14 @@ class SharedFile:
     path: Path
     mtime_ns: int                           # with manifest.size: shows whether the file has changed
 
+    def is_unchanged(self) -> bool:
+        """Is the file still there, as it was when it was shared? If not, it can't be served."""
+        try:
+            info = self.path.stat()
+        except OSError:                     # deleted, or its disk is gone
+            return False
+        return (info.st_size, info.st_mtime_ns) == (self.manifest.size, self.mtime_ns)
+
 
 @dataclass
 class RemoteFile:
@@ -150,6 +158,8 @@ class FileStore:
 
     def _announce_all(self, node_id: str) -> None:
         for shared in self.shared_files():
+            if not shared.is_unchanged():
+                continue
             try:
                 self.node.send_to(node_id, self._describe(FILE_ANNOUNCE, shared.manifest))
             except ConnectionError as e:
@@ -231,5 +241,7 @@ class FileStore:
             log.warning("ignored a bad WHO_HAS from %s", conn.peer_id)
             return
         shared = self.find_shared(file_id)
-        if shared is not None:
+        # Otherwise the peer would count on us, and find out only when it asks for the first chunk.
+        # The file stays in the table: a USB stick, for example, may be plugged in again.
+        if shared is not None and shared.is_unchanged():
             self.node.reply(conn, self._describe(HAVE, shared.manifest))

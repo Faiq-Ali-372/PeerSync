@@ -224,7 +224,13 @@ class Node:
             # A large buffer lets TCP keep receiving while we hash and write. Set before connecting.
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, self.settings.SOCKET_BUF_BYTES)
             sock.settimeout(self.settings.CONNECT_TIMEOUT_S)
-            sock.connect((info.host, info.port))
+            try:
+                sock.connect((info.host, info.port))
+            except OSError as e:
+                # A firewall usually lets a peer call us, but blocks our calls to it. So the peer is
+                # in the table and offers files, and this is the first moment anyone notices.
+                raise ConnectionError(f"can't connect to {info.host}:{info.port} ({e.strerror or e}). "
+                                      "Does the firewall there allow Python?") from e
             sock.settimeout(self.settings.HANDSHAKE_TIMEOUT_S)
             send_frame(sock, self._hello("data"))
             yield sock

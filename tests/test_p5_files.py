@@ -4,6 +4,7 @@ import builtins
 import dataclasses
 import hashlib
 import json
+import os
 import queue
 import random
 import socket
@@ -319,6 +320,46 @@ class TestSharing(FileTestCase):
         wait_until(lambda: self.remote(c) == {file_id: {b.node_id}}, FAST.PEER_TIMEOUT_S, "A is no holder any more")
         b.stop()
         wait_until(lambda: self.remote(c) == {}, FAST.PEER_TIMEOUT_S, "nobody has the file")
+
+    def test_file_gone(self):
+        """G5.7: a deleted or edited file isn't offered, neither to WHO_HAS nor to a new peer, until it is back."""
+        a, d = self.cluster(2)
+        answers = queue.Queue()
+        set_handler(d, HAVE, lambda conn, msg, payload: answers.put(msg["file_id"]))
+        path, other = self.file(b"x" * 100), self.file(b"y" * 50, "other")
+        file_id, other_id = a.share_file(path), a.share_file(other)
+        times = path.stat()
+
+        def offered() -> set[str]:
+            """Asks for both files. The second one is always there, so its answer shows that A has handled both."""
+            for i in (file_id, other_id):
+                d.broadcast(make_msg(WHO_HAS, file_id=i))
+            got = {answers.get(timeout=2)}
+            while other_id not in got:
+                got.add(answers.get(timeout=2))
+            return got
+
+        def restore():
+            path.write_bytes(b"x" * 100)
+            os.utime(path, ns=(times.st_atime_ns, times.st_mtime_ns))
+
+        self.assertEqual(offered(), {file_id, other_id})
+        for i, (name, change) in enumerate((
+                ("deleted", path.unlink), ("shorter", lambda: path.write_bytes(b"x")),
+                ("same size, new time", lambda: os.utime(path, ns=(0, times.st_mtime_ns + 10 ** 9))),
+                ("a folder now", lambda: (path.unlink(), path.mkdir())))):
+            with self.subTest(name):
+                change()
+                self.assertEqual(offered(), {other_id})
+                late = self.node(f"late-{i}")
+                late.connect("127.0.0.1", a.port)
+                wait_until(lambda: other_id in self.remote(late), 2, "the late peer hears of the other file")
+                self.assertNotIn(file_id, self.remote(late))        # A announces in the order of sharing
+                late.stop()
+                if path.is_dir():
+                    path.rmdir()
+                restore()
+                self.assertEqual(offered(), {file_id, other_id})
 
     def test_who_has_on_busy_connection(self):
         """G5.7: HAVE isn't lost, and the reader isn't blocked, when the asking peer is slow to read."""
