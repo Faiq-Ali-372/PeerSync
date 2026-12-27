@@ -18,7 +18,7 @@ from typing import Callable, Iterable
 
 from bench.make_files import MB
 from bench.rtt_test import BUSY, IDLE, RTT_COLUMNS
-from bench.run_matrix import FAULT, HETERO, KIB, LIMITED, THROUGHPUT_COLUMNS, UNLIMITED
+from bench.run_matrix import FAULT, HETERO, KIB, LIMITED, MULTI_PC, SINGLE_PC, THROUGHPUT_COLUMNS, UNLIMITED
 
 ROOT = Path(__file__).resolve().parent.parent
 INK, DIM, GRID, AXIS = "#191919", "#666666", "#e7e7e7", "#c2c2c2"
@@ -70,7 +70,7 @@ def _verified(text: str) -> bool:
     return True
 
 
-_SETUP = _one_of("single-pc", "multi-pc")
+_SETUP = _one_of(SINGLE_PC, MULTI_PC)
 _TINY = 1e-9                                # a time can't be 0
 _THROUGHPUT = dict(zip(THROUGHPUT_COLUMNS, (
     str, str, _SETUP, _one_of(UNLIMITED, LIMITED, HETERO, FAULT), _number(1, True), _number(1, True), _number(1, True),
@@ -199,8 +199,10 @@ def _limit_text(rows: list[dict]) -> str:
 def _panels(rows: list[dict]) -> list[tuple[str, list[dict]]]:
     """E2 is the main result; E1 shows what one computer can do without limits."""
     limited, unlimited = experiment(rows, "E2"), experiment(rows, "E1")
-    return [(name, some) for name, some in ((f"Upload limit {_limit_text(limited)}" if limited else "", limited),
-                                            ("No limit (all nodes on one PC)", unlimited)) if some]
+    laptops = rows[0]["setup"] == MULTI_PC
+    return [(name, some) for name, some in (
+        (f"Upload limit {_limit_text(limited)}{' (several laptops)' * laptops}" if limited else "", limited),
+        (f"No limit ({'several laptops' if laptops else 'all nodes on one PC'})", unlimited)) if some]
 
 
 def throughput_vs_peers(rows: list[dict]):
@@ -346,8 +348,10 @@ def rtt_table(rows: list[dict]) -> str:
 
 
 def make_charts(raw: Path, charts: Path) -> list[Path]:
-    """Check both CSV files and draw all five charts."""
-    rows, rtt = load_throughput(raw / "throughput.csv"), load_rtt(raw / "rtt.csv")
+    """Check both CSV files and draw all charts: five, and three more if there are results of several laptops."""
+    everything, rtt = load_throughput(raw / "throughput.csv"), load_rtt(raw / "rtt.csv")
+    rows = [r for r in everything if r["setup"] == SINGLE_PC]
+    laptops = [r for r in everything if r["setup"] == MULTI_PC]
     missing = [name for name in ("E1", "E2", "E3") if not experiment(rows, name)]
     if missing:
         raise CsvError(f"no results of {', '.join(missing)}, so the charts would be incomplete")
@@ -357,7 +361,12 @@ def make_charts(raw: Path, charts: Path) -> list[Path]:
                        (chunks_per_peer, rows), (rtt_idle_vs_transfer, rtt)):
         paths.append(charts / f"{draw.__name__}.png")
         draw(data).savefig(paths[-1])
+    for draw in (throughput_vs_peers, throughput_vs_size, speedup_vs_peers) if laptops else ():
+        paths.append(charts / f"{draw.__name__}_multi_pc.png")
+        draw(laptops).savefig(paths[-1])
     print(tables(rows) + "\n" + rtt_table(rtt))
+    if laptops:
+        print("\nSeveral laptops" + tables(laptops))
     return paths
 
 

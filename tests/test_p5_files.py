@@ -11,6 +11,7 @@ import threading
 import time
 import tracemalloc
 import unittest
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -329,7 +330,7 @@ class TestSharing(FileTestCase):
             for _ in range(20):
                 a.send_to(RAW_ID, make_msg(BROADCAST), bytes(1 << 20))
 
-        with ThreadPoolExecutor(1) as pool:
+        with ThreadPoolExecutor(1) as pool, peer:       # closing the peer frees the sender if a check fails
             job = pool.submit(flood)
             wait_until(a._conns[RAW_ID].send_lock.locked, 2, "the sender has started")
             for _ in range(100):
@@ -337,10 +338,13 @@ class TestSharing(FileTestCase):
             send_frame(peer, make_msg(FILE_ANNOUNCE, file_id="a" * 64, name="n", size=1))
             wait_until(lambda: "a" * 64 in self.remote(a), 2, "the reader isn't blocked")
             self.assertFalse(job.done(), "the connection was never busy, so this test proved nothing")
-            answers = 0
-            while answers < 100:
-                answers += recv_frame(peer)[0]["type"] == HAVE
+            # Answers may overtake the large messages. So read both to the end, or the sender would wait for ever.
+            got, end = Counter(), time.monotonic() + 10
+            while got[HAVE] < 100 or got[BROADCAST] < 20:
+                self.assertLess(time.monotonic(), end, f"something is missing: {got}")
+                got[recv_frame(peer)[0]["type"]] += 1
             job.result(5)
+            self.assertEqual((got[HAVE], got[BROADCAST]), (100, 20))
 
     @slow
     def test_hashing_does_not_block_chat(self):

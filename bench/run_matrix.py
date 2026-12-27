@@ -19,7 +19,7 @@ import time
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Iterator
+from typing import Callable, Iterator
 
 from bench.launch import WORK, BenchError, Cluster, cluster, next_event
 from bench.make_files import FOLDER, MB, SIZES, make_file
@@ -32,11 +32,16 @@ ROOT = Path(__file__).resolve().parent.parent
 THROUGHPUT_COLUMNS = ("run_id", "timestamp", "setup", "mode", "file_size_bytes", "chunk_size", "num_sources",
                       "upload_limit_bps", "repeat", "duration_s", "verify_s", "throughput_MBps", "chunks_per_peer",
                       "peer_failures", "verified")
+SINGLE_PC, MULTI_PC = "single-pc", "multi-pc"
 UNLIMITED, LIMITED, HETERO, FAULT = "unlimited", "limited", "hetero", "fault"
 KIB = 1024
 SHORT_ID = 8                                # characters of a node ID in the results
 LIMIT_TOLERANCE = 1.1                       # gate G12.5
 EVENT_S = 120                               # longest silence during a download, before we give up
+
+
+class DownloadFailed(BenchError):
+    """PeerSync gave up a download, for example because its only source was lost."""
 
 
 @dataclass(frozen=True)
@@ -86,15 +91,16 @@ def download(c: Cluster, name: str, kill_at_half: bool = False) -> dict:
             c.sources[0].kill()
             kill_at_half = False
         elif event.kind == TRANSFER_FAILED:
-            raise BenchError(f"the download of {name} failed: {d['reason']}")
+            raise DownloadFailed(f"the download of {name} failed: {d['reason']}")
         elif event.kind == TRANSFER_DONE:
             Path(d["path"]).unlink()
             return d
 
 
-def run_group(group: Group, files: dict[int, Path], work: Path = WORK) -> Iterator[dict]:
+def run_group(group: Group, files: dict[int, Path], work: Path = WORK, setup: str = SINGLE_PC,
+              make_cluster: Callable | None = None) -> Iterator[dict]:
     """Do all downloads of a group. Gives one CSV row for each, without run_id and repeat."""
-    with cluster([files[size] for size in group.sizes], group.limits, group.settings, work) as c:
+    with (make_cluster or cluster)([files[size] for size in group.sizes], group.limits, group.settings, work) as c:
         ids = [s.node_id[:SHORT_ID] for s in c.sources]
         for size in group.sizes:
             d = download(c, files[size].name, kill_at_half=group.mode == FAULT)
@@ -102,7 +108,7 @@ def run_group(group: Group, files: dict[int, Path], work: Path = WORK) -> Iterat
                 raise BenchError("the killed source made no difference, so this run doesn't show anything")
             chunks = {i[:SHORT_ID]: n for i, n in d["per_peer"].items()}
             limit = {UNLIMITED: 0, HETERO: json.dumps(dict(zip(ids, group.limits)))}.get(group.mode, group.limits[0])
-            row = dict(setup="single-pc", mode=group.mode, file_size_bytes=size,
+            row = dict(setup=setup, mode=group.mode, file_size_bytes=size,
                        chunk_size=group.settings.CHUNK_SIZE, num_sources=len(ids), upload_limit_bps=limit,
                        duration_s=round(d["duration_s"], 4), verify_s=round(d["verify_s"], 4),
                        throughput_MBps=round(size / MB / d["duration_s"], 3),
@@ -131,6 +137,21 @@ def now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
 
+def run_ids() -> Callable[[str], str]:
+    """Gives the experiments of this start their numbers: E2-20261226-211002-021"""
+    batch, numbers = datetime.now().strftime("%Y%m%d-%H%M%S"), itertools.count(1)
+    return lambda experiment: f"{experiment}-{batch}-{next(numbers):03}"
+
+
+def save(csv_file: CsvFile, run_id: str, repeat: int, repeats: int, row: dict) -> None:
+    """Write a row of run_group() to the file and to the screen."""
+    row = {"run_id": run_id, "timestamp": now(), "repeat": repeat, **row}
+    csv_file.add({column: row[column] for column in THROUGHPUT_COLUMNS})
+    print(f"{repeat}/{repeats}  {run_id.rsplit('-', 3)[0]:<5} {row['file_size_bytes'] / MB:>5g} MB  "
+          f"{row['num_sources']} sources  {row['duration_s']:>7.2f} s  {row['throughput_MBps']:>7.1f} MB/s  "
+          f"{row['chunks_per_peer']}", flush=True)
+
+
 def run(names: list[str], repeats: int, quick: bool, out: Path, append: bool = False,
         files_folder: Path = FOLDER, work: Path = WORK) -> None:
     chosen = {name: groups for name, groups in experiments(quick).items() if name in names}
@@ -139,28 +160,20 @@ def run(names: list[str], repeats: int, quick: bool, out: Path, append: bool = F
     rtt_csv = CsvFile(out / "rtt.csv", RTT_COLUMNS, append) if rtt else None
     groups = [group for groups in chosen.values() for group in groups]
     files = {size: make_file(files_folder, size) for group in groups + rtt for size in group.sizes}
-    batch, numbers = datetime.now().strftime("%Y%m%d-%H%M%S"), itertools.count(1)
-
-    def run_id(experiment: str) -> str:
-        return f"{experiment}-{batch}-{next(numbers):03}"
-
+    run_id = run_ids()
     battery = None if quick else on_battery()           # nobody compares quick results
     for repeat in range(1, repeats + 1):
         for group in groups:
             check_power(battery)
             for row in run_group(group, files, work):
-                row = {"run_id": run_id(group.experiment), "timestamp": now(), "repeat": repeat, **row}
-                throughput_csv.add({column: row[column] for column in THROUGHPUT_COLUMNS})
-                print(f"{repeat}/{repeats}  {group.experiment:<5} {row['file_size_bytes'] / MB:>5g} MB  "
-                      f"{row['num_sources']} sources  {row['duration_s']:>7.2f} s  {row['throughput_MBps']:>7.1f} MB/s  "
-                      f"{row['chunks_per_peer']}", flush=True)
+                save(throughput_csv, run_id(group.experiment), repeat, repeats, row)
         for group in rtt:
             check_power(battery)
             delays = measure(files[group.sizes[0]], len(group.limits), 10 if quick else 100, group.settings, work)
             for condition in (IDLE, BUSY):
                 this_run, at = run_id(group.experiment), now()
                 for seq, rtt_ms in enumerate(delays[condition], 1):
-                    rtt_csv.add(dict(run_id=this_run, timestamp=at, setup="single-pc", condition=condition,
+                    rtt_csv.add(dict(run_id=this_run, timestamp=at, setup=SINGLE_PC, condition=condition,
                                      num_peers=len(group.limits), seq=seq, rtt_ms=round(rtt_ms, 3)))
                 print(f"{repeat}/{repeats}  {group.experiment:<5} {condition:<15} "
                       f"mean {sum(delays[condition]) / len(delays[condition]):.2f} ms", flush=True)
@@ -178,6 +191,11 @@ def on_battery() -> bool:
         return False
     status = (ctypes.c_ubyte * 12)()        # SYSTEM_POWER_STATUS; its first byte: 0 = no mains power
     return bool(ctypes.WinDLL("kernel32").GetSystemPowerStatus(status)) and status[0] == 0
+
+
+def warn_on_battery() -> None:
+    if on_battery():
+        print("warning: this computer runs on battery, so results without a limit will be lower. Better plug it in", file=sys.stderr)
 
 
 @contextlib.contextmanager
@@ -212,8 +230,7 @@ def main(argv: list[str] | None = None) -> int:
     args = p.parse_args(argv)
     # Quick results are no measurements, so they never go to results/ by themselves.
     out = args.out or (WORK / f"quick-{time.strftime('%Y%m%d-%H%M%S')}" if args.quick else ROOT / "results" / "raw")
-    if on_battery():
-        print("warning: this computer runs on battery, so results without a limit will be lower. Better plug it in", file=sys.stderr)
+    warn_on_battery()
     try:
         with no_power_saving():
             run(args.experiments, args.repeats or (1 if args.quick else 5), args.quick, out, args.append)

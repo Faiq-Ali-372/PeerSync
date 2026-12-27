@@ -96,6 +96,21 @@ Close other programs first. Don't plug the power cable in or out during the run,
 
 The results are in `results/raw`, the charts in `results/charts`. The experiments E1–E7 are described in the plan (§12). They need about 2 GB of free space.
 
+### With several laptops
+One computer downloads and measures, up to four others send. All need the same version of the project and mains power.
+
+1. Test the network first, see [above](#checking-the-network-between-laptops).
+2. On the computer that measures, with the number of other laptops:
+   ```
+   py -m bench.laptops measure 3
+   ```
+3. On each of the others, with the address of that computer:
+   ```
+   py -m bench.laptops source 192.168.1.5
+   ```
+
+The rest happens by itself, and the programs end when everything is measured. The laptops create the test files themselves, so nothing has to be copied. To try it first with tiny files, use `measure 3 --quick`. Afterwards, `py -m bench.plot` draws extra charts for the laptops, `…_multi_pc.png`.
+
 ## Limitations
 PeerSync is made for a small group in a trusted local network.
 

@@ -13,7 +13,7 @@ This is the group's agreed plan for building PeerSync: the system architecture, 
 | Proposal | `PeerSync_PDC_Project_Proposal_Revised.docx` (this is the version to follow) |
 | Instructor's conditions | Parallel work: multi-threaded, chunked download from several peers. Measure throughput against number of peers and against file size. |
 | Language | Python 3.10+ (developed on 3.15). Standard library only, except `matplotlib` for charts. |
-| Status | **Gates G1–G10 are ✅**, audited 2026-12-26. P0 still needs teammates' installs. **G12 is ✅.** All automatic tests of G11 pass. **Open: G11.6**, the checklist that a person has to do. **P13 is in progress**: the network check for the laptops is written and tested on one PC. G13 itself needs the laptops. |
+| Status | **Gates G1–G10 are ✅**, audited 2026-12-26. P0 still needs teammates' installs. **G12 is ✅.** All automatic tests of G11 pass. **Open: G11.6**, the checklist that a person has to do. **P13 is in progress**: the network check and the benchmark for several laptops are written and tested on one PC. G13 itself needs the laptops. |
 
 ---
 
@@ -415,6 +415,7 @@ Member roles are **A**: core and networking, **B**: files and parallel download,
 | `bench/rtt_test.py` | message-delay experiments → CSV | C (with A) | 12 |
 | `bench/plot.py` | charts from CSV | C | 12 |
 | `bench/netcheck.py` | test the network between the laptops (G13.1) | C | 13 |
+| `bench/laptops.py` | throughput experiments with the sources on other laptops → CSV | C | 13 |
 | `tests/helpers.py` | shared test tools: `wait_until`, `local_cluster`, random files, leak checks (§11) | **shared** | 0 |
 | `tests/run_gate.py` | phase-gate runner: full suite, repeats, warnings as errors (§11) | **shared** | 0 |
 | `tests/test_architecture.py` | checks the layer and ownership rules automatically (G0) | **shared** | 0 |
@@ -811,6 +812,7 @@ After P2, **three tracks run in parallel**: A on P3–P4, B on P5–P9, C on P10
 **Tasks**
 - [ ] Create the git repo and the GitHub repo; every member clones it and gets a green `py -m tests.run_gate`
 - [ ] Laptops: same Python version; allow Python in Windows Firewall (Private network); all on the same Wi-Fi or hotspot
+- [x] `bench/laptops.py`: the benchmark for several laptops (§12), tested on one PC (G13.7)
 - [ ] Repeat the key benchmarks across machines (1–3 sources, a few sizes) with `setup=multi-pc`
 - [ ] Demo script: start → discovery → chat → share → parallel download with progress → kill a source mid-transfer → recovery → checksum OK
 - [ ] Report: design, protocol, concurrency model, results with charts, discussion (bottlenecks, where speedup stops), limitations (no encryption or authentication, LAN only, no partial sharing)
@@ -825,6 +827,7 @@ After P2, **three tracks run in parallel**: A on P3–P4, B on P5–P9, C on P10
 | G13.4 `[fault]` | Recovery across machines | One source laptop's node is killed at 50%. The download completes correctly |
 | G13.5 | Demo rehearsal | The full demo script runs start to finish **twice in a row** with no restart or fix in between |
 | G13.6 `[stress]` | **Final regression** | The whole suite, G0–G12, passes **3 times in a row** on the final code, on two different machines |
+| G13.7 `[fault]` | Benchmark for several laptops | On one PC, with source programs as separate processes: `measure 2 --quick` gives complete rows with `setup=multi-pc`, and each run uses exactly the sources and limits it should. A run in which a source failed is measured again. If a laptop is lost, both sides end with an error and `results/` stays unchanged. Charts never mix the two setups |
 
 **Exit criteria:** G13 passes. The report and README are complete.
 
@@ -914,7 +917,7 @@ Record every gate result here. A phase is closed only when its row shows ✅.
 | Audit of G0–G10 | 2026-12-26 | none (repo created in P13) | Claude | As G10, but G2 was run again on its own; then `--only G3.2`, `G3.3`, `G8.1`, `G8.6` and `G8.8`, each `--repeat 20`; then `--only G7.2`, `G7.3` and `G7.4`, each `--repeat 10`; then every gate once on Python 3.10.11 | ✅ PASS 5/5 each (ran=46 + 15 + 34 + 28 + 18 + 23 + 26 + 18 + 21 + 11 + 19 = 259, failures=0 errors=0 skipped=0); 20/20 and 10/10 each | 12 new tests. G2 first failed 1 run because of a mistake in a new test, then passed 10/10. On 3.10, all pass except the `tkinter` import, which the portable Python used here doesn't include |
 | G11 | 2026-12-26 | none (repo created in P13) | Claude | `run_gate --only G0 --repeat 5`, the same for G1–G3 and then G4–G6, side by side; then G7 and G9; then G8 and G10; then `--only G3.2`, `G3.3` (20 times) and `G3.12`, `G7.2`, `G7.3`, `G7.4` (10 times). After the last change, which was in the window only: G0, G10 and G11, each `--repeat 5`, and the full suite once | Automatic tests PASS 5/5 each (ran=46 + 15 + 35 + 34 + 18 + 24 + 26 + 18 + 21 + 11 + 19 + 27 = 294, failures=0 errors=0 skipped=0); 20/20 and 10/10. **Not closed: G11.6 (checklist) is open** | G11 first failed 1 run in G11.2 (51.8 ms, limit 50): Windows 11 slows down and interrupts background programs on battery. Fixed in the window, limit unchanged: full speed while there is work (G11.7), and cards of old downloads are reused. After that, the flood passed 20 of 20 in the situation where 5 of 16 had failed. **2026-12-27: G11.2 failed again** (64 ms) next to other gates and a busy browser. Measured in 12 runs: 1 of 6 failed with the browser alone, 5 of 6 with other gates as well; our own work per tick was at most 36 ms, the rest was other programs using the processor. Test and limit unchanged: run G11 alone, with other programs closed |
 | G12 | 2026-12-26 | none (repo created in P13) | Claude | `run_gate --only G0 --repeat 5`, the same for G1–G3 and then G4–G6, side by side; then G11; then G12; then G7 and G9; then G8 and G10. `bench.run_matrix`: all experiments, 5 repeats, one PC | ✅ PASS 5/5 each (ran=46 + 15 + 35 + 34 + 18 + 24 + 26 + 18 + 21 + 11 + 19 + 27 + 29 = 323, failures=0 errors=0 skipped=0). Results and charts are in `results/` (committed in P13) | 51/51 deliberate bugs caught, one of them only on Python 3.10, where it matters. 500 MB with 4 sources: 3.97× as fast with 5 MB/s per source, 1.46× without a limit. G12 was run 5 more times after the last corrections: 5/5. E7: 2 requests in flight are 37% faster than 1, so 2 stays (ADR 0009). E1, E5, E6 and E7 were measured again, on battery at full speed: the first results mixed mains and battery power, and Windows had slowed the programs down |
-| G13 | 2026-12-27 | none yet | Claude | `run_gate --only G13 --repeat 5` | **Open.** Only the program for G13.1 is tested, on one PC: PASS 5/5 (ran=6 failures=0 errors=0 skipped=0) | 12/12 deliberate bugs caught. G13.1–G13.6 need the laptops |
+| G13 | 2026-12-27 | none yet | Claude | `run_gate --only G13 --repeat 5` next to `--only G0 --repeat 5`; then `--only G12 --repeat 5`; then G11 once; then G1–G10 once, in three lanes; G5 again `--repeat 5` after its fix | **Open.** G13.7 and the program for G13.1 are tested on one PC: G13 PASS 5/5 (ran=20 failures=0 errors=0 skipped=0), G0 5/5 (46), G12 5/5 (29), G1–G11 PASS once each | 57/57 deliberate bugs caught. G13.1–G13.6 need the laptops. **G5 first failed:** a G5.7 test hung. Cause: the test stopped reading after 100 answers; if these overtook the last large messages, the sender waited for ever (54 of 362 runs under load). Fixed in the test, which now also requires all 20 messages: 0 of 2,066 failed |
 
 ---
 
@@ -949,6 +952,17 @@ Details of the values:
 
 Measuring conditions: the sources are separate processes. The experiments take turns, so all of them run once, then all a second time, and so on. In experiments with a limit, `UPLOAD_BURST_S` is 0.02, or the head start of 0.1 s would look like a higher speed for small files. The benchmark asks Windows for full speed, and it stops if the power cable is plugged in or out, because the two conditions can't be compared.
 
+### Several laptops (`setup=multi-pc`)
+```
+py -m bench.laptops measure 3               on the computer that downloads
+py -m bench.laptops source 192.168.1.5      on each source laptop, with the address of that computer
+```
+- E1 and E2 with 1 to N laptops and 10, 100 and 250 MB, 5 repeats. The other experiments stay on one PC.
+- Every laptop is started once and makes the test files itself (fixed seed, so they are the same everywhere). The measuring computer tells each one over a separate connection when to start and stop its node, and with which limit. So the experiments can take turns, which matters because the speed of Wi-Fi changes over time.
+- With n sources, it is always the first n laptops that connected.
+- If a source fails during a run, this run says nothing about n sources. It is thrown away and measured again, at most 3 times.
+- The rows go to `results/raw/throughput.csv` only when everything is finished. Until then they are in `nodes/bench/`.
+
 ### `results/raw/rtt.csv`
 ```
 run_id,timestamp,setup,condition,num_peers,seq,rtt_ms
@@ -961,6 +975,8 @@ run_id,timestamp,setup,condition,num_peers,seq,rtt_ms
 3. `speedup_vs_peers.png`: measured speedup plus an ideal y = x line
 4. `chunks_per_peer.png`: stacked bars (E3)
 5. `rtt_idle_vs_transfer.png`: box plot (E5)
+
+If there are `multi-pc` results, charts 1–3 are drawn a second time with only those, as `…_multi_pc.png`. The two setups never share a chart or a mean.
 
 ---
 

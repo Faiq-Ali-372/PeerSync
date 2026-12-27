@@ -73,7 +73,7 @@ class SourceProcess:
 @dataclasses.dataclass
 class Cluster:
     node: Node                              # the receiver
-    sources: list[SourceProcess]
+    sources: list                           # SourceProcess, or Laptop in laptops.py; both have a node_id
     file_ids: dict[str, str]                # file name -> file ID
 
 
@@ -91,21 +91,26 @@ def cluster(files: Sequence[Path], limits: Sequence[float | None], settings: Set
             _start_source(sources, folder, f"source{number}", limit, files, node.port, settings)
         for source in sources:
             source.wait_ready()
-        file_ids: dict[str, str] = {}
-
-        def all_announced() -> bool:
-            holders = {f.name: set(f.holders) for f in node.remote_files()}
-            file_ids.update({f.name: f.file_id for f in node.remote_files()})
-            return all(holders.get(path.name) == {s.node_id for s in sources} for path in files)
-
-        wait_for(node, all_announced, START_S, "every source to announce its files")
-        yield Cluster(node, sources, file_ids)
+        yield Cluster(node, sources, wait_for_files(node, {s.node_id for s in sources}, files))
     finally:
         try:
             node.stop()                     # first, or the sources would try to reach it again
         finally:
             _stop_sources(sources)
             shutil.rmtree(folder, ignore_errors=True)
+
+
+def wait_for_files(node: Node, source_ids: set[str], files: Sequence[Path]) -> dict[str, str]:
+    """Wait until every source has announced every file. Returns file name -> file ID."""
+    file_ids: dict[str, str] = {}
+
+    def all_announced() -> bool:
+        holders = {f.name: set(f.holders) for f in node.remote_files()}
+        file_ids.update({f.name: f.file_id for f in node.remote_files()})
+        return all(holders.get(path.name) == source_ids for path in files)
+
+    wait_for(node, all_announced, START_S, "every source to announce its files")
+    return file_ids
 
 
 def wait_for(node: Node, cond: Callable[[], bool], timeout: float, what: str) -> None:
@@ -139,7 +144,7 @@ def _start_source(sources: list[SourceProcess], folder: Path, name: str, limit: 
     folder /= name
     (folder / "shared").mkdir(parents=True)
     for path in files:
-        _link(path, folder / "shared" / path.name)
+        link_file(path, folder / "shared" / path.name)
     command = [sys.executable, "-m", "bench.launch", "--name", name, "--dir", str(folder),
                "--connect", str(receiver_port), "--settings", json.dumps(dataclasses.asdict(settings))]
     if limit is not None:
@@ -151,7 +156,7 @@ def _start_source(sources: list[SourceProcess], folder: Path, name: str, limit: 
     sources.append(SourceProcess(name, folder, limit, process))
 
 
-def _link(path: Path, target: Path) -> None:
+def link_file(path: Path, target: Path) -> None:
     """The same file under a second name. It needs no space, unlike a copy for every source."""
     try:
         os.link(path, target)

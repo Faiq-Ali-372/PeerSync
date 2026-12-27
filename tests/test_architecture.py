@@ -52,6 +52,7 @@ LAYERS = {
     "bench.rtt_test": 4,
     "bench.plot": 4,
     "bench.netcheck": 4,
+    "bench.laptops": 4,
 }
 LOCAL_TOP_LEVEL = {"peersync", "bench", "main"}
 TIMEOUT_FUNCS = {"settimeout", "sleep", "join", "wait", "dump_traceback_later"}
