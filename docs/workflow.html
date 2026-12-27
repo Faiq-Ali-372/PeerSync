@@ -1,0 +1,105 @@
+<!DOCTYPE html>
+<html lang="en"><head><meta charset="utf-8">
+<title>PeerSync download workflow</title>
+<meta name="claude:search" content="An animated explainer of a peer-to-peer file download, like a small BitTorrent simulator. Viewers press play, change each source's speed, limit the downloader's link or stop a source, and watch chunks arrive. Below it are the software layers, speed measurements and three design choices. White page with red, blue and ochre ink.">
+<meta name="viewport" content="width=device-width">
+<link href="https://fonts.googleapis.com/css2?family=Literata:opsz,wght@7..72,400;7..72,600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#0f1217);--ink:light-dark(#10131a,#eceef2);--soft:light-dark(#555c69,#a9b0bd);--line:light-dark(#d9dce2,#333945);--a:light-dark(#c1121f,#ff7078);--b:light-dark(#0b4f8a,#74b4ee);--c:light-dark(#8a6100,#e0b24a);--field:light-dark(#0b4f8a,#0d3a63)}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 Literata,Georgia,serif;overflow-x:clip}
+section,header{padding:clamp(24px,4vw,56px) max(5vw,16px)}section>*,header>*{max-width:1100px;margin-inline:auto}
+h1,h2{font-weight:600;line-height:1.08;margin-block:0 12px}h1{font-size:clamp(32px,5vw,50px)}h2{font-size:clamp(25px,3vw,34px)}p{max-width:68ch;margin-block:0 16px}h1~p,h2~p{margin-inline:auto}header p,section p{margin-left:max(0px,calc((100% - 1100px)/2))}
+button{font:inherit;min-height:44px;padding:0 18px;border:1.5px solid var(--ink);background:none;color:var(--ink);border-radius:4px;cursor:pointer}
+button.go{background:var(--ink);color:var(--bg)}:focus-visible{outline:3px solid var(--b);outline-offset:2px}
+.bar{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+#steps{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:4px;list-style:none;padding:0;margin-block:20px 8px}
+#steps li{border-top:4px solid var(--line);padding-top:6px;font-size:14px;color:var(--soft)}#steps li.on{border-color:var(--a);color:var(--ink);font-weight:600}#steps li.done{border-color:var(--ink)}
+#say{min-height:3.2em;font-size:18px;margin-block:8px 14px}
+.peer{display:grid;grid-template-columns:190px minmax(0,1fr) 110px 92px;gap:14px;align-items:center;padding-block:10px;border-top:1px solid var(--line)}
+.peer label{font-weight:600}.peer small{display:block;color:var(--soft);font-weight:400;font-size:14px}
+input[type=range]{width:100%;height:28px;accent-color:var(--p,var(--ink));display:block}
+.lane{height:34px;border-bottom:2px solid var(--p);position:relative;font-size:14px}.lane i{position:absolute;top:5px;width:46px;height:22px;background:var(--p);color:var(--bg);font-style:normal;text-align:center;line-height:22px;font-size:13px}.lane span{position:absolute;left:0;top:5px;color:var(--p)}
+.dead{opacity:.45}.cnt{text-align:right}
+#grid{display:grid;grid-template-columns:repeat(30,minmax(0,1fr));gap:3px;margin-block:16px}#grid b{aspect-ratio:1;border:1px solid var(--line)}
+#grid b.w{border:2px dashed var(--p)}#grid b.d{background:var(--p);border-color:var(--p)}
+#out{display:flex;flex-wrap:wrap;gap:8px 40px;margin-top:12px}#out div{font-size:14px;color:var(--soft)}#out b{display:block;font-size:30px;line-height:1.1;color:var(--ink);font-weight:600}
+.blue{background:var(--field);color:#fff}.layer{display:grid;grid-template-columns:130px minmax(0,1fr);gap:16px;border-top:1px solid #ffffff66;padding-block:12px}.layer b{font-size:19px}
+.m{display:grid;grid-template-columns:210px minmax(0,1fr);gap:4px 16px;align-items:center;margin-top:8px;font-size:15px}.m div{height:26px;display:flex;align-items:center;gap:8px;white-space:nowrap}.m u{height:20px;background:var(--b);display:block}.m .r u{background:var(--a)}
+dl{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px;margin-block:20px 0}dt{font-size:20px;font-weight:600;line-height:1.25;margin-bottom:8px}dd{margin:0}
+.note{font-size:14px;color:var(--soft)}
+@media(max-width:700px){.peer{grid-template-columns:minmax(0,1fr) 92px}.lane{grid-column:1/-1;order:3}.cnt{order:4;text-align:left;grid-column:1/-1}#steps li{font-size:13px}#steps{grid-template-columns:repeat(3,minmax(0,1fr))}#grid{grid-template-columns:repeat(15,minmax(0,1fr))}dl{grid-template-columns:1fr}.layer,.m{grid-template-columns:1fr;gap:2px}}
+</style></head><body>
+<header>
+<h1>One file, downloaded from three computers at once</h1>
+<p>Press play. Then change the speeds or stop a computer while it runs, and see how the others take over its work.</p>
+<div class="bar"><button class="go" id="play">Play</button><button id="reset">Start again</button></div>
+<ol id="steps"></ol>
+<p id="say" aria-live="polite"></p>
+<div id="peers"></div>
+<div class="peer"><label for="cap">Your download link<small id="capv"></small></label><input type="range" id="cap" min="2" max="40" value="30"></div>
+<div id="grid" role="img" aria-label="60 chunks of the file, coloured by the computer that sent them"></div>
+<div id="out"></div>
+<p class="note">This is a simulation of a 60 MB file in 60 chunks, not a measurement.</p>
+</header>
+<section class="blue"><h2>Each program has five layers</h2>
+<p>A layer uses only the ones below it, so a change to the window can't break the network code.</p>
+<div id="layers"></div></section>
+<section><h2>The network is the slow part, not Python</h2>
+<p>Measured on the development PC in MB per second. The Ethernet bar is the theoretical limit. Everything our code does is faster than the cable, so the design should keep the cable busy.</p>
+<div class="m" id="bars"></div>
+<p class="note" style="margin-top:14px">Median of 5 runs with 256 MB in memory. Transfers ran inside one PC and one Python process, with SHA-256 checking on.</p></section>
+<section style="border-top:1px solid var(--line)"><h2>Three choices for the group</h2>
+<dl><div><dt>Make the file ID protect the chunk list</dt><dd>Recommended. A wrong list is rejected at once, so honest computers are never blamed for bad chunks. It costs almost nothing.</dd></div>
+<div><dt>Ask for two chunks at a time</dt><dd>Recommended later. It removes the short wait between chunks: about 5% on Ethernet and 9% on Wi-Fi, by calculation. Add it once recovery works, and keep it only if it measures faster.</dd></div>
+<div><dt>Ask twice for the last chunk</dt><dd>Not recommended yet. It avoids waiting for the slowest computer at the end, but that wait is only one chunk. Measure first.</dd></div></dl></section>
+<script>{
+const $=i=>document.getElementById(i),N=60;
+const S=[['Join','You connect to one computer you know. It sends you the list of all the others, and you connect to them too.'],
+['Ask','You ask everyone: who has this file? Three computers answer that they do.'],
+['Get the list','One of them sends the list of chunks, with a SHA-256 hash for each one.'],
+['Download','One thread per computer takes the next free chunk from a shared queue. Faster computers finish sooner, so they take more.'],
+['Check','You hash the whole file. If it matches, the download is correct.'],
+['Share','You now have the full file, so you can send it to others too.']];
+const msg=[['HELLO, PEER_LIST','HELLO, PEER_LIST','HELLO, PEER_LIST'],['HAVE','HAVE','HAVE'],['MANIFEST','','']];
+const P=[['A',10,'--a'],['B',5,'--b'],['C',2,'--c']].map(([n,v,c])=>({n,v,c}));
+$('steps').innerHTML=S.map(s=>`<li>${s[0]}</li>`).join('');
+$('grid').innerHTML='<b></b>'.repeat(N);
+$('peers').innerHTML=P.map((p,i)=>`<div class="peer" id="p${i}" style="--p:var(${p.c})"><label for="s${i}">Computer ${p.n}<small id="v${i}"></small><input type="range" id="s${i}" min="1" max="20" value="${p.v}"></label><div class="lane" id="l${i}"></div><div class="cnt" id="c${i}"></div><button id="k${i}">Stop</button></div>`).join('');
+$('layers').innerHTML=[['Screen','Terminal or window. Shows peers, chat and progress.'],['Assembly','Creates the node and plugs the features in.'],['Features','Finding peers, chat, sharing files, parallel download.'],['Core','Listens for connections, tracks peers, passes on messages.'],['Wire','Turns messages into bytes and back. Built and tested.']].map(l=>`<div class="layer"><b>${l[0]}</b><span>${l[1]}</span></div>`).join('');
+$('bars').innerHTML=[['1 Gbps Ethernet',118,'r'],['Transfer from 1 source',226],['Transfer from 3 sources',511],['SHA-256 on 1 thread',605],['SHA-256 on 4 threads',2030]].map(b=>`<span>${b[0]}</span><div class="${b[2]||''}"><u style="width:${b[1]/2030*82}%"></u>${b[1].toLocaleString('en')}</div>`).join('');
+let st,wait,run=false,q,t,done,last=0;
+const cells=[...$('grid').children];
+function reset(){st=0;wait=0;t=0;done=0;q=[...Array(N).keys()];P.forEach(p=>{p.job=null;p.cnt=0;p.dead=false});cells.forEach(c=>{c.className='';c.style=''});run=false;draw()}
+function mark(i,p,c){cells[i].className=c;cells[i].style.setProperty('--p',`var(${p.c})`)}
+function step(d){
+ if(st!==3){if(st<5){wait+=d;if(wait>2.6){wait=0;st++}}else run=false;return}
+ const live=P.filter(p=>!p.dead);
+ if(!live.length){run=false;return}
+ d*=1.2;t+=d;
+ live.forEach(p=>{if(!p.job&&q.length){p.job={i:q.shift(),f:0};mark(p.job.i,p,'w')}});
+ const act=live.filter(p=>p.job),sum=act.reduce((s,p)=>s+p.v,0),k=Math.min(1,+$('cap').value/sum);
+ act.forEach(p=>{p.job.f+=p.v*k*d;if(p.job.f>=1){mark(p.job.i,p,'d');p.cnt++;done++;p.job=null}});
+ if(done===N){st=4;wait=0}
+}
+function kill(p){p.dead=!p.dead;if(p.dead&&p.job){cells[p.job.i].className='';q.unshift(p.job.i);p.job=null}draw()}
+function draw(){
+ [...$('steps').children].forEach((l,i)=>l.className=i===st?'on':i<st?'done':'');
+ const none=P.every(p=>p.dead);
+ $('say').textContent=none&&st<4?'Every computer has stopped, so the download fails. Turn one back on to continue.':S[st][1];
+ $('play').textContent=run?'Pause':st===5?'Play again':'Play';
+ P.forEach((p,i)=>{$('v'+i).textContent=`sends ${p.v} MB/s`;$('p'+i).classList.toggle('dead',p.dead);$('k'+i).textContent=p.dead?'Turn on':'Stop';$('c'+i).textContent=p.cnt+(p.cnt===1?' chunk':' chunks');
+  $('l'+i).innerHTML=p.dead?'<span>stopped</span>':p.job?`<i style="left:calc(${Math.min(1,p.job.f)} * (100% - 46px))">${p.job.i+1}</i>`:st<3?`<span>${msg[st][i]}</span>`:''});
+ $('capv').textContent=`receives up to ${$('cap').value} MB/s`;
+ const one=N/Math.min(P[0].v,+$('cap').value);
+ $('out').innerHTML=[[`${done} of ${N}`,'chunks received'],[t.toFixed(1)+' s','time so far'],[(t?done/t:0).toFixed(1)+' MB/s','average speed'],[one.toFixed(1)+' s','if only computer A sent it']].map(o=>`<div><b>${o[0]}</b>${o[1]}</div>`).join('');
+}
+function tick(now){if(!run)return;const d=Math.min(.05,(now-last)/1000);last=now;step(d);draw();if(run)requestAnimationFrame(tick)}
+function play(){if(st===5){reset()}run=!run;draw();if(run){last=performance.now();requestAnimationFrame(tick)}}
+$('play').onclick=play;$('reset').onclick=reset;$('cap').oninput=draw;
+P.forEach((p,i)=>{$('s'+i).oninput=e=>{p.v=+e.target.value;draw()};$('k'+i).onclick=()=>{kill(p);if(st===3&&!run&&!p.dead)play()}});
+reset();
+// Open part-way through the download, so the mechanism is visible at once.
+st=3;for(let i=0;i<45;i++)step(.05);draw();
+}</script></body></html>

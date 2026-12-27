@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.pyc
+
+# Runtime data of local nodes (plan §8)
+nodes/
+
+# Unfinished downloads and temporary benchmark output
+*.part
+results/raw/*.tmp
+
+# Large generated test files (bench/make_files.py)
+bench/files/
+
+# Editors
+.vscode/
+.idea/
+
+# The proposal has our names and registration numbers, and the repo is public
+*.docx
